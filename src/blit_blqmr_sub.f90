@@ -6,6 +6,11 @@
 !!
 !!  URL: http://blit.sourceforge.net
 !!
+!!  Compile-time options:
+!!    -DNO_BLAS     : Use Fortran matmul instead of BLAS dgemm/zgemm
+!!    -DNO_UMFPACK  : Remove UMFPACK/ILU preconditioner (pcond_type 1,2)
+!!                    Only Jacobi-split (pcond_type=3) and no-precond (0)
+!!
 !!  License:
 !!      BSD or LGPL or GPL, see LICENSE_*.txt for more details
 !!
@@ -29,11 +34,15 @@
         this%droptol=0.001_Kdouble
         this%maxit=this%n
         this%state=0
-        this%pcond_type=1
-#ifdef _OPENMP
-        this%nblock=1          ! Default: 1 RHS per OMP thread (best parallel scaling)
+#ifdef NO_UMFPACK
+        this%pcond_type=3
 #else
-        this%nblock=0          ! Default: all RHS in one block (no splitting)
+        this%pcond_type=1
+#endif
+#ifdef _OPENMP
+        this%nblock=1
+#else
+        this%nblock=0
 #endif
         this%isquasires=1
         this%debug=0
@@ -59,8 +68,10 @@
         type(BLQMRSolver), intent(inout) :: this
         integer, optional :: isresize
 
+#ifndef NO_UMFPACK
         if(.not. present(isresize)) &
                 call ILUPcondDestroy(this%ilu)
+#endif
         if (allocated(jacobi_sqrt_diag)) &
                 deallocate(jacobi_sqrt_diag)
 
@@ -85,6 +96,7 @@
         if(this%pcond_type > 0) then
             select case(this%pcond_type)
             
+#ifndef NO_UMFPACK
             case(1, 2)  ! ILU-left or ILU-split
                 call ILUPcondCreate(this%ilu, this%n, nnz)
 #if MTYPEID == MTYPEID_COMPLEX
@@ -92,6 +104,7 @@
                 call ILUPcondPrep(this%ilu, Ap, Ai, real(Ax), this%droptol, aimag(Ax))
 #else
                 call ILUPcondPrep(this%ilu, Ap, Ai, Ax, this%droptol)
+#endif
 #endif
 
             case(3)  ! Jacobi-split
@@ -186,11 +199,8 @@
             qmr_pool(tid)%flag       = -1
             qmr_pool(tid)%res        = 1e100_Kdouble
             qmr_pool(tid)%relres     = 1e100_Kdouble
-            ! Share the parent's preconditioner (read-only during solve)
-            ! - ILU: numeric/symbolic handles are only read by umf4solr
-            ! - Jacobi: jacobi_sqrt_diag is module-level and read-only
             qmr_pool(tid)%ilu        = this%ilu
-            qmr_pool(tid)%state      = 1  ! Mark as prepared (skip BLQMRPrep)
+            qmr_pool(tid)%state      = 1
         enddo
 
         ! Initialize worst-case convergence tracking
@@ -200,10 +210,11 @@
         max_res = 0.0_Kdouble
 
         ! Pin BLAS to 1 thread to avoid oversubscription inside OMP parallel region
-        ! Save current setting, set to 1, restore after parallel region
         saved_blas_threads = 1
+#ifndef NO_BLAS
         call blit_get_blas_threads(saved_blas_threads)
         call blit_set_blas_threads(1)
+#endif
 
         !$omp parallel do default(none) &
         !$omp shared(nchunks, nb, nrhs, nn, Ap, Ai, Ax, nnz, x, b, qmr_pool) &
@@ -223,12 +234,10 @@
             qmr_pool(tid)%res    = 1e100_Kdouble
             qmr_pool(tid)%relres = 1e100_Kdouble
 
-            ! Solve this chunk
             call BLQMRSolve(qmr_pool(tid), Ap, Ai, Ax, nnz, &
                             x(:, col_start:col_end), &
                             b(:, col_start:col_end), blk_nrhs)
 
-            ! Track worst-case convergence info
             max_flag   = max(max_flag, qmr_pool(tid)%flag)
             max_iter   = max(max_iter, qmr_pool(tid)%iter)
             max_relres = max(max_relres, qmr_pool(tid)%relres)
@@ -237,12 +246,12 @@
         !$omp end parallel do
 
         ! Restore BLAS thread count
+#ifndef NO_BLAS
         call blit_set_blas_threads(saved_blas_threads)
+#endif
 
-        ! Cleanup - do NOT call BLQMRDestroy since pool shares parent's ILU
         deallocate(qmr_pool)
 
-        ! Store aggregate convergence info
         this%flag   = max_flag
         this%iter   = max_iter
         this%relres = max_relres
@@ -341,18 +350,30 @@
             call apply_precond_matvec(v(:,:,t3), vt)
             
             ! vt = vt - v(:,:,t3n) * beta(:,:,t3)^T
+#ifdef NO_BLAS
+            vt = vt - matmul(v(:,:,t3n), transpose(beta(:,:,t3)))
+#else
             call gemm_nnt(v(:,:,t3n), beta(:,:,t3), vt, negone, one)
+#endif
 
             ! alpha = v(:,:,t3)^T * vt
+#ifdef NO_BLAS
+            alpha = matmul(transpose(v(:,:,t3)), vt)
+#else
             call gemm_tn(v(:,:,t3), vt, alpha)
+#endif
 
             ! vt = vt - v(:,:,t3) * alpha
+#ifdef NO_BLAS
+            vt = vt - matmul(v(:,:,t3), alpha)
+#else
             call gemm_nn(v(:,:,t3), alpha, vt, negone, one)
+#endif
 
             call qqr(vt, v(:,:,t3p), beta(:,:,t3p))
             call compute_omega(v(:,:,t3p), omega(:,:,t3p))
 
-            ! Small matrix operations (m x m)
+            ! Small matrix operations (m x m) — always use matmul
             tmp0 = matmul(omega(:,:,t3n), transpose(beta(:,:,t3)))
             theta = matmul(Qb(:,:,t3nn), tmp0)
             tmp1 = matmul(Qd(:,:,t3nn), tmp0)
@@ -378,15 +399,25 @@
 
             call inv(zeta, tmp0)
 
+            ! p = (v - p_prev*eta - p_prevprev*theta) * inv(zeta)
+#ifdef NO_BLAS
+            p(:,:,t3) = matmul((v(:,:,t3) - matmul(p(:,:,t3n),eta) &
+                        - matmul(p(:,:,t3nn),theta)), tmp0)
+#else
             tmp = v(:,:,t3)
             call gemm_nn(p(:,:,t3n), eta, tmp, negone, one)
             call gemm_nn(p(:,:,t3nn), theta, tmp, negone, one)
             call gemm_nn(tmp, tmp0, p(:,:,t3), one, zero)
+#endif
 
             tau = matmul(Qa(:,:,t3), taut)
             
             ! x = x + p(:,:,t3) * tau
+#ifdef NO_BLAS
+            x = x + matmul(p(:,:,t3), tau)
+#else
             call gemm_nn(p(:,:,t3), tau, x, one, one)
+#endif
 
             taut = matmul(Qc(:,:,t3), taut)
 
@@ -394,7 +425,11 @@
                 Qres = compute_qres_mm(taut)
             else
                 call update_omegat()
+#ifdef NO_BLAS
+                tmp = matmul(omegat, taut)
+#else
                 call gemm_nn(omegat, taut, tmp, one, zero)
+#endif
 #if MTYPEID == MTYPEID_COMPLEX
                 tmp = conjg(tmp)
 #endif
@@ -434,12 +469,11 @@
         contains
 
         !------------------------------------------------------------------
-        ! BLAS wrappers - internal procedures have access to nn, m
+        ! BLAS wrappers - only compiled when NO_BLAS is not defined
         !------------------------------------------------------------------
         
+#ifndef NO_BLAS
         subroutine gemm_nn(A, B, C, alpha_val, beta_val)
-        ! C = alpha * A * B + beta * C
-        ! A is (nn x m), B is (m x m), C is (nn x m)
         MTYPE(kind=Kdouble), intent(in) :: A(nn,m), B(m,m)
         MTYPE(kind=Kdouble), intent(inout) :: C(nn,m)
         MTYPE(kind=Kdouble), intent(in) :: alpha_val, beta_val
@@ -451,8 +485,6 @@
         end subroutine gemm_nn
 
         subroutine gemm_nnt(A, B, C, alpha_val, beta_val)
-        ! C = alpha * A * B^T + beta * C
-        ! A is (nn x m), B is (m x m), C is (nn x m)
         MTYPE(kind=Kdouble), intent(in) :: A(nn,m), B(m,m)
         MTYPE(kind=Kdouble), intent(inout) :: C(nn,m)
         MTYPE(kind=Kdouble), intent(in) :: alpha_val, beta_val
@@ -464,8 +496,6 @@
         end subroutine gemm_nnt
 
         subroutine gemm_tn(A, B, C)
-        ! C = A^T * B
-        ! A is (nn x m), B is (nn x m), C is (m x m)
         MTYPE(kind=Kdouble), intent(in) :: A(nn,m), B(nn,m)
         MTYPE(kind=Kdouble), intent(out) :: C(m,m)
 #if MTYPEID == MTYPEID_REAL
@@ -474,6 +504,11 @@
         call zgemm('T', 'N', m, m, nn, (1.0d0,0.0d0), A, nn, B, nn, (0.0d0,0.0d0), C, m)
 #endif
         end subroutine gemm_tn
+#endif
+
+        !------------------------------------------------------------------
+        ! Helper subroutines
+        !------------------------------------------------------------------
 
         subroutine compute_omega(vin, omegaout)
         MTYPE(kind=Kdouble), intent(in) :: vin(nn,m)
@@ -521,6 +556,9 @@
         do j = 1, m
             tmp0(j,:) = Qd(:,j,t3) / omega(j,j,t3p)
         enddo
+#ifdef NO_BLAS
+        omegat = matmul(omegat, transpose(Qc(:,:,t3))) + matmul(v(:,:,t3p), tmp0)
+#else
 #if MTYPEID == MTYPEID_REAL
         call dgemm('N', 'T', nn, m, m, 1.0d0, omegat, nn, Qc(1,1,t3), m, 0.0d0, tmp, nn)
         call dgemm('N', 'N', nn, m, m, 1.0d0, v(1,1,t3p), nn, tmp0, m, 1.0d0, tmp, nn)
@@ -529,6 +567,7 @@
         call zgemm('N', 'N', nn, m, m, (1.0d0,0.0d0), v(1,1,t3p), nn, conjg(tmp0), m, (1.0d0,0.0d0), tmp, nn)
 #endif
         omegat = tmp
+#endif
         end subroutine update_omegat
 
         subroutine apply_precond_residual()
@@ -536,6 +575,7 @@
         if(this%pcond_type <= 0) return
 
         select case(this%pcond_type)
+#ifndef NO_UMFPACK
         case(1)  ! ILU-left
             tmp = vt
 #if MTYPEID == MTYPEID_REAL
@@ -555,6 +595,7 @@
                     rtmp(:,:,1), real(tmp,Kdouble), aimag(Ax), rtmp(:,:,2), aimag(tmp))
             vt = cmplx(rtmp(:,:,1), rtmp(:,:,2), kind=Kdouble)
 #endif
+#endif
 
         case(3)  ! Jacobi-split
             do j = 1, m
@@ -573,6 +614,7 @@
         integer :: j
 
         select case(this%pcond_type)
+#ifndef NO_UMFPACK
         case(1)  ! ILU-left
             call spmulmat(Ap, Ai, Ax, vin, tmp)
 #if MTYPEID == MTYPEID_REAL
@@ -599,6 +641,7 @@
                   rtmp(:,:,1), real(tmp2_vec,Kdouble), aimag(Ax), rtmp(:,:,2), aimag(tmp2_vec))
             vtout = cmplx(rtmp(:,:,1), rtmp(:,:,2), kind=Kdouble)
 #endif
+#endif
 
         case(3)  ! Jacobi-split
             do j = 1, m
@@ -619,6 +662,7 @@
         if(this%pcond_type <= 0) return
 
         select case(this%pcond_type)
+#ifndef NO_UMFPACK
         case(2)  ! ILU-split
             tmp = x
 #if MTYPEID == MTYPEID_REAL
@@ -627,6 +671,7 @@
             call ILUPcondSolveU(this%ilu, Ap, Ai, real(Ax,Kdouble), nn, m, &
                   rtmp(:,:,1), real(tmp,Kdouble), aimag(Ax), rtmp(:,:,2), aimag(tmp))
             x = cmplx(rtmp(:,:,1), rtmp(:,:,2), kind=Kdouble)
+#endif
 #endif
 
         case(3)  ! Jacobi-split

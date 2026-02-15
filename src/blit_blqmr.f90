@@ -18,10 +18,28 @@
 #define MTYPEID_REAL    1
 #define MTYPEID_COMPLEX 2
 
+#ifdef NO_UMFPACK
+! Stub type matching ILUPcond memory layout so BLQMRSolver is binary-compatible
+module blit_ilupcond_stub
+        use iso_c_binding, only: c_int,c_double,c_ptr,c_null_ptr
+        implicit none
+        type, bind(c) :: ILUPcondStub
+                integer(c_int) :: n, nz, status, iscomplex
+                type(c_ptr) :: numeric = c_null_ptr
+                type(c_ptr) :: symbolic = c_null_ptr
+                real(c_double),dimension(20) :: control
+        end type ILUPcondStub
+end module blit_ilupcond_stub
+#endif
+
 module blit_blqmr_real
         use iso_c_binding, only: c_char,c_size_t,c_int,c_double,c_ptr
         use blit_precision
+#ifdef NO_UMFPACK
+        use blit_ilupcond_stub
+#else
         use blit_ilupcond
+#endif
         use blit_sparseutil_real
         use blit_matrixutil_real
 
@@ -36,9 +54,13 @@ module blit_blqmr_real
         type, bind(c) :: BLQMRSolver
                 integer(c_int) :: n, nrhs, maxit, state, flag, iter, isquasires, debug
                 integer(c_int) :: pcond_type  ! 0=none, 1=ILU-left, 2=ILU-split, 3=Jacobi-split
-                integer(c_int) :: nblock      ! NEW: block size for OpenMP parallelism
-                real(c_double) :: qtol, droptol, res, relres
+                integer(c_int) :: nblock      ! block size for OpenMP parallelism
+#ifdef NO_UMFPACK
+                type (ILUPcondStub) :: ilu
+#else
                 type (ILUPcond) :: ilu
+#endif
+                real(c_double) :: qtol, droptol, res, relres
         end type BLQMRSolver
         real(kind=Kdouble), allocatable :: jacobi_sqrt_diag(:)
 save
@@ -62,7 +84,11 @@ end module blit_blqmr_real
 module blit_blqmr_complex
         use iso_c_binding, only: c_char,c_size_t,c_int,c_double
         use blit_precision
+#ifdef NO_UMFPACK
+        use blit_ilupcond_stub
+#else
         use blit_ilupcond
+#endif
         use blit_sparseutil_complex
         use blit_matrixutil_complex
 
@@ -78,8 +104,12 @@ module blit_blqmr_complex
                 integer(c_int) :: n, nrhs, maxit, state, flag, iter, isquasires, debug
                 integer(c_int) :: pcond_type
                 integer(c_int) :: nblock
-                real(c_double) :: qtol, droptol, res, relres
+#ifdef NO_UMFPACK
+                type (ILUPcondStub) :: ilu
+#else
                 type (ILUPcond) :: ilu
+#endif
+                real(c_double) :: qtol, droptol, res, relres
         end type BLQMRSolver
         complex(kind=Kdouble), allocatable :: jacobi_sqrt_diag(:)
 save
@@ -122,7 +152,7 @@ implicit none
 
        qmr%maxit=100
        qmr%qtol=1e-5_Kdouble
-       qmr%pcond_type=1
+       qmr%pcond_type=3
        qmr%droptol=0.0001_Kdouble
        qmr%isquasires=0
 
@@ -132,7 +162,7 @@ implicit none
        print *, qmr%iter, qmr%flag, qmr%res, qmr%relres
        write (*,'(F8.3)') x
 
-       ! Test OpenMP path with nblock=1 (each RHS solved independently)
+       ! Test OpenMP path with nblock=1
        x=0._Kdouble
        qmr%nblock=1
        call BLQMRSolveOMP(qmr,Ap,Ai,Ax, nz, x, b,size(b,2))

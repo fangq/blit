@@ -2,17 +2,19 @@
 # Makefile for BLIT BLQMR MEX extension
 #
 # Usage:
-#   make              - build MEX file for MATLAB
-#   make oct          - build .mex file for Octave
-#   make bundle       - copy shared library deps for deployment (Linux)
+#   make              - build MEX file for MATLAB (full: BLAS + UMFPACK)
+#   make oct          - build .mex file for Octave (full: BLAS + UMFPACK)
+#   make bundle       - copy shared library deps for full build deployment
+#   make deploy       - build lightweight MATLAB MEX (NO_BLAS + NO_UMFPACK)
+#   make deployoct    - build lightweight Octave MEX (NO_BLAS + NO_UMFPACK)
+#   make deploybundle - copy shared library deps for deploy build
 #   make clean        - remove build artifacts
 #   make test         - run MATLAB test
 #   make testoct      - run Octave test
 #
 # Build requirements:
-#   Linux:   sudo apt install libopenblas-dev libsuitesparse-dev patchelf
-#   macOS:   brew install openblas suite-sparse
-#   Windows: pacman -S mingw-w64-x86_64-openblas mingw-w64-x86_64-suitesparse
+#   Full build:   sudo apt install libopenblas-dev libsuitesparse-dev patchelf
+#   Deploy build: sudo apt install liblapack-dev libblas-dev patchelf
 #
 # This Makefile lives in blit/matlab/src/
 # =============================================================================
@@ -116,9 +118,6 @@ UMFPACK_LIBS += $(call _try_lib,metis)
 
 # ---------- BLAS/LAPACK detection ----------
 ifeq ($(PLATFORM),linux)
-  # Prefer OpenBLAS (multi-threaded) over reference BLAS.
-  # Cannot use MATLAB's -lmwblas: it uses ILP64 (64-bit ints),
-  # gfortran BLAS calls use LP64 (32-bit ints) — mixing crashes.
   OPENBLAS_SO := $(firstword $(wildcard \
       /usr/lib/x86_64-linux-gnu/openblas-pthread/libopenblas.so.0 \
       /usr/lib/x86_64-linux-gnu/openblas-openmp/libopenblas.so.0 \
@@ -130,7 +129,6 @@ ifeq ($(PLATFORM),linux)
   else
     BLAS_LAPACK_LIBS = -llapack -lblas
   endif
-
 else ifeq ($(PLATFORM),macos)
   OPENBLAS_PREFIX := $(shell brew --prefix openblas 2>/dev/null)
   ifneq ($(OPENBLAS_PREFIX),)
@@ -145,10 +143,28 @@ else ifeq ($(PLATFORM),macos)
   endif
 endif
 
+# ---------- Static PIC LAPACK/BLAS for deploy builds (Linux) ----------
+ifeq ($(PLATFORM),linux)
+  LAPACK_PIC := $(firstword $(wildcard \
+      /usr/lib/x86_64-linux-gnu/liblapack_pic.a))
+  BLAS_PIC   := $(firstword $(wildcard \
+      /usr/lib/x86_64-linux-gnu/libblas_pic.a \
+      /usr/lib/x86_64-linux-gnu/blas/libblas.a))
+  ifneq ($(LAPACK_PIC),)
+    ifneq ($(BLAS_PIC),)
+      DEPLOY_BLAS_LAPACK = -Wl,--allow-multiple-definition $(LAPACK_PIC) $(BLAS_PIC)
+    else
+      DEPLOY_BLAS_LAPACK = -Wl,--allow-multiple-definition $(LAPACK_PIC) -lblas
+    endif
+  else
+    DEPLOY_BLAS_LAPACK = -llapack -lblas
+  endif
+endif
+
 # ---------- Version script (Linux: hides internal symbols from MATLAB) ------
 VERSION_MAP := $(MKFILE_DIR)/blit_mex.map
 
-# ---------- MATLAB MEX link libraries ----------
+# ---------- Full build link libraries ----------
 ifeq ($(PLATFORM),linux)
   MEXLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath-link,$(MATLAB_LIB) -lmx -lmex \
                 $(BLAS_LAPACK_LIBS) \
@@ -156,7 +172,8 @@ ifeq ($(PLATFORM),linux)
                 -lgfortran -lgomp -lm -lpthread \
                 -static-libgcc \
                 -Wl,-Bsymbolic -Wl,--version-script,$(VERSION_MAP)
-
+  OCT_LINKLIBS = $(SS_LIB_FLAGS) $(UMFPACK_LIBS) $(BLAS_LAPACK_LIBS) \
+                 -lgfortran -lgomp -lm -static-libgcc
 else ifeq ($(PLATFORM),macos)
   MEXLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath,$(MATLAB_LIB) -lmx -lmex \
                 $(BLAS_LAPACK_LIBS) \
@@ -165,7 +182,8 @@ else ifeq ($(PLATFORM),macos)
                 -Wl,-rpath,@loader_path/blqmr_deps \
                 -Wl,-exported_symbol,_mexFunction \
                 -Wl,-exported_symbol,_mexfunction_
-
+  OCT_LINKLIBS = $(SS_LIB_FLAGS) $(UMFPACK_LIBS) -llapack -lblas \
+                 -lgfortran -lgomp -lm
 else
   MEXLINKLIBS = -L$(MATLAB_LIB) -lmx -lmex \
                 -lopenblas \
@@ -173,15 +191,37 @@ else
                 -lgfortran -lgomp -lm \
                 -static-libgcc -static-libgfortran \
                 -Wl,-Bstatic -lgomp -lwinpthread -Wl,-Bdynamic
-endif
-
-# ---------- Octave link libraries ----------
-ifeq ($(PLATFORM),linux)
-  OCT_LINKLIBS = $(SS_LIB_FLAGS) $(UMFPACK_LIBS) $(BLAS_LAPACK_LIBS) \
-                 -lgfortran -lgomp -lm -static-libgcc
-else
   OCT_LINKLIBS = $(SS_LIB_FLAGS) $(UMFPACK_LIBS) -llapack -lblas \
                  -lgfortran -lgomp -lm
+endif
+
+# ---------- Deploy build link libraries (NO_BLAS + NO_UMFPACK) ----------
+# Must statically link LAPACK+BLAS for MATLAB MEX. Shared -llapack gets
+# hijacked by MATLAB's MKL (ILP64, 64-bit integers) at runtime, causing
+# "Parameter N was incorrect on entry to ZGEQRF" errors because our code
+# passes 32-bit integers. Static linking with -Wl,-Bsymbolic ensures
+# internal symbol binding.
+ifeq ($(PLATFORM),linux)
+  DEPLOYLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath-link,$(MATLAB_LIB) -lmx -lmex \
+                   $(DEPLOY_BLAS_LAPACK) \
+                   -lgfortran -lgomp -lm -lpthread \
+                   -static-libgcc \
+                   -Wl,-Bsymbolic -Wl,--version-script,$(VERSION_MAP)
+  DEPLOYOCTLINKLIBS = $(DEPLOY_BLAS_LAPACK) \
+                      -lgfortran -lgomp -lm -static-libgcc
+else ifeq ($(PLATFORM),macos)
+  DEPLOYLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath,$(MATLAB_LIB) -lmx -lmex \
+                   -framework Accelerate \
+                   -lgfortran -lgomp -lm \
+                   -Wl,-rpath,@loader_path/blqmr_deps \
+                   -Wl,-exported_symbol,_mexFunction \
+                   -Wl,-exported_symbol,_mexfunction_
+  DEPLOYOCTLINKLIBS = -framework Accelerate -lgfortran -lgomp -lm
+else
+  DEPLOYLINKLIBS = -L$(MATLAB_LIB) -lmx -lmex \
+                   -llapack -lgfortran -lgomp -lm \
+                   -static-libgcc -static-libgfortran
+  DEPLOYOCTLINKLIBS = -llapack -lblas -lgfortran -lgomp -lm
 endif
 
 # ---------- Source files ----------
@@ -195,15 +235,21 @@ F_SRCS := $(SRC_DIR)/blit_const.f90 \
 C_SRCS := $(SRC_DIR)/umf4_f77wrapper.c \
           $(SRC_DIR)/blit_blas_threads.c
 
-# ---------- MATLAB MEX objects ----------
+# Deploy sources: no ILU, no UMFPACK wrapper, no BLAS thread control
+DEPLOY_F_SRCS := $(SRC_DIR)/blit_const.f90 \
+                 $(SRC_DIR)/blit_matrixutil.f90 \
+                 $(SRC_DIR)/blit_sparseutil.f90 \
+                 $(SRC_DIR)/blit_blqmr.f90 \
+                 $(SRC_DIR)/blit_blqmr_f2py.f90
+
+# ---------- Full build objects ----------
 MEX_GATE     := $(MKFILE_DIR)/blqmr_mex.f90
 MEX_GATE_OBJ := $(BUILD_DIR)/blqmr_mex.o
-F_OBJS := $(patsubst $(SRC_DIR)/%.f90,$(BUILD_DIR)/%.o,$(F_SRCS))
-C_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
-ALL_OBJS := $(F_OBJS) $(C_OBJS)
-TARGET := $(MEX_DIR)/blqmr_.$(MEX_EXT)
+F_OBJS       := $(patsubst $(SRC_DIR)/%.f90,$(BUILD_DIR)/%.o,$(F_SRCS))
+C_OBJS       := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
+ALL_OBJS     := $(F_OBJS) $(C_OBJS)
+TARGET       := $(MEX_DIR)/blqmr_.$(MEX_EXT)
 
-# ---------- Octave MEX objects ----------
 BUILD_DIR_OCT := $(BUILD_DIR)/oct
 OCT_MEX_GATE  := $(MKFILE_DIR)/blqmr_mex.c
 OCT_GATE_OBJ  := $(BUILD_DIR_OCT)/blqmr_mex.o
@@ -211,6 +257,16 @@ OCT_F_OBJS    := $(patsubst $(SRC_DIR)/%.f90,$(BUILD_DIR_OCT)/%.o,$(F_SRCS))
 OCT_C_OBJS    := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR_OCT)/%.o,$(C_SRCS))
 OCT_ALL_OBJS  := $(OCT_F_OBJS) $(OCT_C_OBJS)
 OCT_TARGET    := $(MEX_DIR)/blqmr_.mex
+
+# ---------- Deploy build objects ----------
+DEPLOY_BUILD       := $(BUILD_DIR)/deploy
+DEPLOY_FFLAGS      := $(FFLAGS) -DNO_BLAS -DNO_UMFPACK
+DEPLOY_F_OBJS      := $(patsubst $(SRC_DIR)/%.f90,$(DEPLOY_BUILD)/%.o,$(DEPLOY_F_SRCS))
+DEPLOY_GATE_OBJ    := $(DEPLOY_BUILD)/blqmr_mex.o
+
+DEPLOY_BUILD_OCT   := $(DEPLOY_BUILD)/oct
+DEPLOY_OCT_F_OBJS  := $(patsubst $(SRC_DIR)/%.f90,$(DEPLOY_BUILD_OCT)/%.o,$(DEPLOY_F_SRCS))
+DEPLOY_OCT_GATE_OBJ:= $(DEPLOY_BUILD_OCT)/blqmr_mex.o
 
 # ---------- Bundle paths ----------
 BUNDLE_DIR    := $(MEX_DIR)/blqmr_deps
@@ -220,7 +276,7 @@ BUNDLE_SCRIPT := $(MKFILE_DIR)/bundle_deps.sh
 # Top-level targets
 # =============================================================================
 
-.PHONY: all oct clean bundle test testoct dirs
+.PHONY: all oct clean bundle deploy deploybundle deployoct test testoct dirs
 
 all: dirs $(TARGET)
 
@@ -230,7 +286,7 @@ dirs:
 	@mkdir -p $(BUILD_DIR) $(BUILD_DIR_OCT)
 
 # =============================================================================
-# MATLAB MEX build
+# MATLAB MEX build (full)
 # =============================================================================
 
 $(MEX_GATE_OBJ): $(MEX_GATE) $(F_OBJS) | dirs
@@ -249,7 +305,6 @@ $(TARGET): $(MEX_GATE_OBJ) $(ALL_OBJS)
 	$(FC) -shared -o $@ $(MEX_GATE_OBJ) $(ALL_OBJS) $(MEXLINKLIBS)
 endif
 
-# ---------- MATLAB Fortran objects ----------
 $(BUILD_DIR)/blit_const.o: $(SRC_DIR)/blit_const.f90 | dirs
 	$(FC) $(FFLAGS) -J$(BUILD_DIR) -c $< -o $@
 
@@ -275,7 +330,7 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | dirs
 	$(CC) $(CFLAGS) $(SS_INC_FLAGS) -c $< -o $@
 
 # =============================================================================
-# Octave MEX build
+# Octave MEX build (full)
 # =============================================================================
 
 $(OCT_GATE_OBJ): $(OCT_MEX_GATE) $(OCT_F_OBJS) | dirs
@@ -290,7 +345,6 @@ $(OCT_TARGET): $(OCT_GATE_OBJ) $(OCT_ALL_OBJS)
 	$(MKOCTFILE) --mex $(OCT_GATE_OBJ) $(OCT_ALL_OBJS) $(OCT_LINKLIBS) -o $@
 endif
 
-# ---------- Octave Fortran objects ----------
 $(BUILD_DIR_OCT)/blit_const.o: $(SRC_DIR)/blit_const.f90 | dirs
 	$(FC) $(FFLAGS) -J$(BUILD_DIR_OCT) -c $< -o $@
 
@@ -316,15 +370,95 @@ $(BUILD_DIR_OCT)/%.o: $(SRC_DIR)/%.c | dirs
 	$(CC) $(CFLAGS) $(SS_INC_FLAGS) -c $< -o $@
 
 # =============================================================================
+# Deploy build: NO_BLAS + NO_UMFPACK (minimal dependencies)
+# =============================================================================
+
+deploy: dirs $(TARGET)_deploy
+	@echo ""
+	@echo "=== Deploy build complete ==="
+	@echo "  Binary: $(TARGET)"
+	@echo "  Flags:  NO_BLAS NO_UMFPACK"
+	@echo "  Deps:   libgfortran, libgomp (+ MATLAB libs)"
+
+deploybundle: deploy
+	@echo "=== Bundling deploy dependencies ==="
+	@rm -rf $(BUNDLE_DIR)
+	@sh $(BUNDLE_SCRIPT) $(TARGET) $(BUNDLE_DIR)
+	@if [ -f $(OCT_TARGET) ]; then \
+	    echo "Also bundling Octave MEX dependencies..."; \
+	    sh $(BUNDLE_SCRIPT) $(OCT_TARGET) $(BUNDLE_DIR); \
+	fi
+	@echo ""
+	@echo "=== Deploy bundle complete ==="
+	@ls -lh $(BUNDLE_DIR)/
+
+$(TARGET)_deploy: $(DEPLOY_GATE_OBJ) $(DEPLOY_F_OBJS)
+	@mkdir -p $(DEPLOY_BUILD)
+	$(FC) -shared -o $(TARGET) $(DEPLOY_GATE_OBJ) $(DEPLOY_F_OBJS) $(DEPLOYLINKLIBS)
+ifeq ($(PLATFORM),linux)
+	patchelf --set-rpath '$$ORIGIN/blqmr_deps' $(TARGET)
+endif
+
+$(DEPLOY_GATE_OBJ): $(MEX_GATE) $(DEPLOY_F_OBJS) | dirs
+	@mkdir -p $(DEPLOY_BUILD)
+	$(FC) $(DEPLOY_FFLAGS) -DMATLAB_DEFAULT_RELEASE=R2017b -I$(MATLAB_INC) -I$(DEPLOY_BUILD) -c $< -o $@
+
+$(DEPLOY_BUILD)/blit_const.o: $(SRC_DIR)/blit_const.f90 | dirs
+	@mkdir -p $(DEPLOY_BUILD)
+	$(FC) $(DEPLOY_FFLAGS) -J$(DEPLOY_BUILD) -c $< -o $@
+
+$(DEPLOY_BUILD)/blit_matrixutil.o: $(SRC_DIR)/blit_matrixutil.f90 $(DEPLOY_BUILD)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD) -J$(DEPLOY_BUILD) -c $< -o $@
+
+$(DEPLOY_BUILD)/blit_sparseutil.o: $(SRC_DIR)/blit_sparseutil.f90 $(DEPLOY_BUILD)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD) -J$(DEPLOY_BUILD) -c $< -o $@
+
+$(DEPLOY_BUILD)/blit_blqmr.o: $(SRC_DIR)/blit_blqmr.f90 \
+    $(DEPLOY_BUILD)/blit_const.o \
+    $(DEPLOY_BUILD)/blit_sparseutil.o $(DEPLOY_BUILD)/blit_matrixutil.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD) -I$(SRC_DIR) -J$(DEPLOY_BUILD) -c $< -o $@
+
+$(DEPLOY_BUILD)/blit_blqmr_f2py.o: $(SRC_DIR)/blit_blqmr_f2py.f90 \
+    $(DEPLOY_BUILD)/blit_blqmr.o $(DEPLOY_BUILD)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD) -c $< -o $@
+
+# ---------- Deploy Octave ----------
+
+deployoct: dirs $(OCT_TARGET)_deploy
+
+$(OCT_TARGET)_deploy: $(DEPLOY_OCT_GATE_OBJ) $(DEPLOY_OCT_F_OBJS)
+	@mkdir -p $(DEPLOY_BUILD_OCT)
+	$(MKOCTFILE) --mex $(DEPLOY_OCT_GATE_OBJ) $(DEPLOY_OCT_F_OBJS) $(DEPLOYOCTLINKLIBS) -o $(OCT_TARGET)
+ifeq ($(PLATFORM),linux)
+	patchelf --set-rpath '$$ORIGIN/blqmr_deps' $(OCT_TARGET)
+endif
+
+$(DEPLOY_OCT_GATE_OBJ): $(OCT_MEX_GATE) $(DEPLOY_OCT_F_OBJS) | dirs
+	@mkdir -p $(DEPLOY_BUILD_OCT)
+	$(MKOCTFILE) --mex -c $(SS_INC_FLAGS) $< -o $@
+
+$(DEPLOY_BUILD_OCT)/blit_const.o: $(SRC_DIR)/blit_const.f90 | dirs
+	@mkdir -p $(DEPLOY_BUILD_OCT)
+	$(FC) $(DEPLOY_FFLAGS) -J$(DEPLOY_BUILD_OCT) -c $< -o $@
+
+$(DEPLOY_BUILD_OCT)/blit_matrixutil.o: $(SRC_DIR)/blit_matrixutil.f90 $(DEPLOY_BUILD_OCT)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD_OCT) -J$(DEPLOY_BUILD_OCT) -c $< -o $@
+
+$(DEPLOY_BUILD_OCT)/blit_sparseutil.o: $(SRC_DIR)/blit_sparseutil.f90 $(DEPLOY_BUILD_OCT)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD_OCT) -J$(DEPLOY_BUILD_OCT) -c $< -o $@
+
+$(DEPLOY_BUILD_OCT)/blit_blqmr.o: $(SRC_DIR)/blit_blqmr.f90 \
+    $(DEPLOY_BUILD_OCT)/blit_const.o \
+    $(DEPLOY_BUILD_OCT)/blit_sparseutil.o $(DEPLOY_BUILD_OCT)/blit_matrixutil.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD_OCT) -I$(SRC_DIR) -J$(DEPLOY_BUILD_OCT) -c $< -o $@
+
+$(DEPLOY_BUILD_OCT)/blit_blqmr_f2py.o: $(SRC_DIR)/blit_blqmr_f2py.f90 \
+    $(DEPLOY_BUILD_OCT)/blit_blqmr.o $(DEPLOY_BUILD_OCT)/blit_const.o
+	$(FC) $(DEPLOY_FFLAGS) -I$(DEPLOY_BUILD_OCT) -c $< -o $@
+
+# =============================================================================
 # Bundle shared library dependencies for deployment
 # =============================================================================
-#
-# Collects non-system shared library deps into blqmr_deps/ alongside the MEX.
-# The MEX rpath ($ORIGIN/blqmr_deps, set by patchelf during build) ensures
-# bundled libs are found first at runtime.
-#
-# Requires: bundle_deps.sh (in this directory), patchelf (Linux)
-# To deploy: ship blqmr_.mexa64 + blqmr_deps/ + .m files together.
 
 bundle: $(TARGET)
 	@echo "=== Bundling shared library dependencies ==="
