@@ -294,19 +294,7 @@ if (~exist('x0', 'var') || isempty(x0))
     x0 = zeros(size(B));
 end
 
-%% Optimized scalar path for m=1 (single RHS)
-%  This provides ~2x speedup over MATLAB's built-in qmr()
-if m == 1
-    if (nargin < 6)
-        M1 = [];
-        M2 = [];
-    end
-    [x, flag, relres, iter, resv] = blqmr_scalar(A, B, qtol, maxit, ...
-                                                 isprecond, M1, M2, x0, isquasires);
-    return
-end
-
-%% Original block QMR algorithm for m>1
+%% Original block QMR algorithm for m>=1
 
 x = x0;
 iter = 0;
@@ -515,10 +503,10 @@ function invA = inv_safe(A)
 tol = 1e-14;
 n = size(A, 1);
 if n == 1
-    if abs(A(1, 1)) < tol
+    if abs(A(1,1)) < tol
         invA = 0;
     else
-        invA = 1 / A(1, 1);
+        invA = 1 / A(1,1);
     end
     return
 end
@@ -710,11 +698,7 @@ if abs(beta_val) < 1e-14
     % Quasi-norm near zero: check if truly converged or quasi-breakdown
     true_nrm = norm(vt);
     if true_nrm < 1e-14
-        flag = 0;
-        relres = 0;
-        iter = 0;
-        resv = [];
-        return
+        flag = 0; relres = 0; iter = 0; resv = []; return
     end
     % Quasi-breakdown at start: fall back to Hermitian norm
     beta_val = true_nrm;
@@ -733,19 +717,13 @@ if isquasires
     Qres0 = abs(taot);
 else
     omega_val = omega(t3p);
-    if abs(omega_val) < 1e-300
-        omega_val = 1;
-    end
+    if abs(omega_val) < 1e-300; omega_val = 1; end
     omegat = v(:, t3p) / omega_val;
     Qres0 = norm(vt);
 end
 
 if Qres0 < 1e-14
-    flag = 0;
-    relres = 0;
-    iter = 0;
-    resv = [];
-    return
+    flag = 0; relres = 0; iter = 0; resv = []; return
 end
 
 flag = 1;
@@ -807,10 +785,7 @@ for k = 1:maxit
     if zeta < 1e-14
         % Singular zeta: skip update (Fortran returns zero from inv,
         % so p=0, no x update). Set Q to identity so taot passes through.
-        Qa(t3) = 1;
-        Qb(t3) = 0;
-        Qc(t3) = 0;
-        Qd(t3) = 1;
+        Qa(t3) = 1; Qb(t3) = 0; Qc(t3) = 0; Qd(t3) = 1;
         p(:, t3) = 0;
         tau = Qa(t3) * taot;
         taot = Qc(t3) * taot;
@@ -840,9 +815,7 @@ for k = 1:maxit
         Qres = abs(taot);  % eq 31
     else
         omega_val = omega(t3p);
-        if abs(omega_val) < 1e-300
-            omega_val = 1;
-        end
+        if abs(omega_val) < 1e-300; omega_val = 1; end
         omegat = omegat * Qc(t3)' + v(:, t3p) * (Qd(t3) / omega_val);
         R = omegat * taot;
         Qres = abs(R);  % eq 32

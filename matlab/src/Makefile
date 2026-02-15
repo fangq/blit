@@ -259,7 +259,7 @@ DEPLOY_F_SRCS := $(SRC_DIR)/blit_const.f90 \
 DEPLOY_FFLAGS := $(FFLAGS) -DNO_BLAS -DNO_UMFPACK
 
 # ---------- Full build objects ----------
-MEX_GATE     := $(MKFILE_DIR)/blqmr_mex.f90
+MEX_GATE     := $(MKFILE_DIR)/blqmr_mex.c
 MEX_GATE_OBJ := $(BUILD_DIR)/blqmr_mex.o
 F_OBJS       := $(patsubst $(SRC_DIR)/%.f90,$(BUILD_DIR)/%.o,$(F_SRCS))
 C_OBJS       := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
@@ -267,7 +267,7 @@ ALL_OBJS     := $(F_OBJS) $(C_OBJS)
 TARGET       := $(MEX_DIR)/blqmr_.$(MEX_EXT)
 
 BUILD_DIR_OCT := $(BUILD_DIR)/oct
-OCT_MEX_GATE  := $(MKFILE_DIR)/blqmr_mex.c
+OCT_MEX_GATE  := $(MEX_GATE)
 OCT_GATE_OBJ  := $(BUILD_DIR_OCT)/blqmr_mex.o
 OCT_F_OBJS    := $(patsubst $(SRC_DIR)/%.f90,$(BUILD_DIR_OCT)/%.o,$(F_SRCS))
 OCT_C_OBJS    := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR_OCT)/%.o,$(C_SRCS))
@@ -305,7 +305,7 @@ dirs:
 # =============================================================================
 
 $(MEX_GATE_OBJ): $(MEX_GATE) $(F_OBJS) | dirs
-	$(FC) $(FFLAGS) -DMATLAB_DEFAULT_RELEASE=R2017b -I$(MATLAB_INC) -I$(BUILD_DIR) -c $< -o $@
+	$(CC) $(CFLAGS) -DMATLAB_DEFAULT_RELEASE=R2017b -I$(MATLAB_INC) -c $< -o $@
 
 ifeq ($(PLATFORM),windows)
 $(TARGET): $(MEX_GATE_OBJ) $(ALL_OBJS)
@@ -419,7 +419,7 @@ endif
 
 $(DEPLOY_GATE_OBJ): $(MEX_GATE) $(DEPLOY_F_OBJS) | dirs
 	@mkdir -p $(DEPLOY_BUILD)
-	$(FC) $(DEPLOY_FFLAGS) -DMATLAB_DEFAULT_RELEASE=R2017b -I$(MATLAB_INC) -I$(DEPLOY_BUILD) -c $< -o $@
+	$(CC) $(CFLAGS) -DMATLAB_DEFAULT_RELEASE=R2017b -I$(MATLAB_INC) -c $< -o $@
 
 $(DEPLOY_BUILD)/blit_const.o: $(SRC_DIR)/blit_const.f90 | dirs
 	@mkdir -p $(DEPLOY_BUILD)
