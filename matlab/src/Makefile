@@ -159,8 +159,9 @@ else ifeq ($(PLATFORM),macos)
   OPENBLAS_PREFIX := $(shell brew --prefix openblas 2>/dev/null)
   ifneq ($(OPENBLAS_PREFIX),)
     OPENBLAS_MACOS_A := $(wildcard $(OPENBLAS_PREFIX)/lib/libopenblas.a)
+    LIBOMP_PREFIX := $(shell brew --prefix libomp 2>/dev/null)
     ifneq ($(OPENBLAS_MACOS_A),)
-      STATIC_BLAS_LAPACK = -force_load $(OPENBLAS_MACOS_A)
+      STATIC_BLAS_LAPACK = -Wl,-force_load,$(OPENBLAS_MACOS_A)
     else
       STATIC_BLAS_LAPACK = -L$(OPENBLAS_PREFIX)/lib -lopenblas
     endif
@@ -171,8 +172,9 @@ else ifeq ($(PLATFORM),macos)
   MEXLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath,$(MATLAB_LIB) -lmx -lmex \
                 $(SS_LIB_FLAGS) $(UMFPACK_LIBS) \
                 $(STATIC_BLAS_LAPACK) \
-                -lgfortran -lgomp -lm \
+                -lgfortran -L$(LIBOMP_PREFIX)/lib -lomp -lm \
                 -Wl,-rpath,@loader_path/blqmr_deps \
+                -Wl,-rpath,$(LIBOMP_PREFIX)/lib \
                 -Wl,-exported_symbol,_mexFunction \
                 -Wl,-exported_symbol,_mexfunction_
 
@@ -223,10 +225,12 @@ ifeq ($(PLATFORM),linux)
                       -lgfortran -lgomp -lm
 
 else ifeq ($(PLATFORM),macos)
+  LIBOMP_PREFIX := $(shell brew --prefix libomp 2>/dev/null)
   DEPLOYLINKLIBS = -L$(MATLAB_LIB) -Wl,-rpath,$(MATLAB_LIB) -lmx -lmex \
                    -framework Accelerate \
-                   -lgfortran -lgomp -lm \
+                   -lgfortran -L$(LIBOMP_PREFIX)/lib -lomp -lm \
                    -Wl,-rpath,@loader_path/blqmr_deps \
+                   -Wl,-rpath,$(LIBOMP_PREFIX)/lib \
                    -Wl,-exported_symbol,_mexFunction \
                    -Wl,-exported_symbol,_mexfunction_
   DEPLOYOCTLINKLIBS = -framework Accelerate -lgfortran -lgomp -lm
