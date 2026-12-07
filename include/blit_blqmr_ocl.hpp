@@ -514,16 +514,28 @@ namespace detail {
 /*===========================================================================*/
 
 /** \brief The block operations of solve() on the OpenCL device (see the file header) */
+/** \brief An n x m block on the OpenCL device */
+struct OclBlock {
+    ocl::BufPtr buf;
+};
+
 template<class T>
-struct DevOps {
+struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
+    using M = OclBlock;
+    using Base = GpuOpsBase<DevOps<T>, T, OclBlock>;
+    using Base::comb;
+    using Base::acc;
+    using Base::minus;
+
+    /** @brief Whether gram() may also form the Hermitian Gram matrix (work items per entry: 2 m^2 <= 256) */
+    static bool herm_in_gram(std::size_t m) {
+        return 2 * m * m <= 256;
+    }
+
     static constexpr std::size_t max_cols = 64;   ///< the widest block of one device solve (private arrays of MM)
     static constexpr bool cplx = !std::is_same<T, double>::value;
     typedef ocl::cl_kernel cl_kernel_t;
     typedef ocl::cl_ulong cl_ulong;
-
-    struct M {
-        ocl::BufPtr buf;
-    };
 
     /** \brief A preconditioner factor: 0 on the host, 1 a diagonal, 2 a triangular matrix */
     struct Factor {
@@ -574,18 +586,6 @@ struct DevOps {
         }
     }
 
-    Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
-                  bool talk) {
-        m = B.c;
-        launches = syncs = host_qr = 0;
-        qnorm_of.reset();
-        Result<T> r = solve<T>(*this, B, x0, x0_zero, tol, maxit, P.isprecond, quasires, rankcheck, talk);
-        r.device = true;
-        r.launches = launches;
-        r.syncs = syncs;
-        r.host_qr = host_qr;
-        return r;
-    }
 
     std::size_t bytes() const {
         return std::max<std::size_t>(1, n * m) * sizeof(T);
@@ -845,20 +845,6 @@ struct DevOps {
         launch(k, n);
     }
 
-    void acc(M& y, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
-        comb_into(y, true, terms);
-    }
-
-    M comb(std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
-        M y = fresh();
-        comb_into(y, false, terms);
-        return y;
-    }
-
-    M minus(const M& x, const M& y) {
-        const Blk<T> I = Blk<T>::eye(m), nI = neg(I);
-        return comb({{&x, &I}, {&y, &nI}});
-    }
 
     /**
      * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well. A work group
@@ -868,62 +854,10 @@ struct DevOps {
      * The groups' partial sums are added on the host in a fixed order
      */
     Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
-        const std::size_t mm = m * m, parts = herm ? 2 * mm : mm, R = std::max<std::size_t>(1, 256 / parts);
-        const std::size_t K = (parts + 255) / 256;
-        const std::size_t ch = std::min<std::size_t>(256, 32768 / (2 * m * sizeof(T)));
-        const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), 224);
-        const std::string term = herm ? "e < MM * MM ? MUL(xs[r + a * CH], ys[r + b * CH]) : MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])" :
-                                 bil ? "MUL(xs[r + a * CH], ys[r + b * CH])" : "MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])";
-        const std::string load = std::string("  const ulong G = get_num_groups(0);\n") +
-                                 "  for (ulong c0 = get_group_id(0) * CH; c0 < n; c0 += G * CH) {\n"
-                                 "    const int rows = (int)min((ulong)CH, n - c0);\n"
-                                 "    for (int q = lid; q < rows * MM; q += 256) {\n"
-                                 "      const int r = q % rows, c = q / rows;\n"
-                                 "      xs[r + c * CH] = X[c0 + r + c * n];\n" +
-                                 std::string(bil ? "      ys[r + c * CH] = Y[c0 + r + c * n];\n" : "") +
-                                 "    }\n"
-                                 "    barrier(CLK_LOCAL_MEM_FENCE);\n";
-        std::string body = prelude() + "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
-                           "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) + "\n"
-                           "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
-                           "void blit_k(const ulong n, __global const T* X, __global const T* Y, __global T* P) {\n"
-                           "  __local T xs[CH * MM], ys[CH * MM];\n";
-
-        if (K == 1) {
-            body += "  __local T sh[256];\n"
-                    "  const int lid = get_local_id(0), e = lid / R, sub = lid % R;\n"
-                    "  const int a = e % MM, b = (e / MM) % MM;\n"
-                    "  T acc = ZERO;\n" + load +
-                    "    if (e < PARTS) {\n"
-                    "      for (int r = sub; r < rows; r += R) acc += " + term + ";\n"
-                    "    }\n"
-                    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                    "  }\n"
-                    "  sh[lid] = acc;\n"
-                    "  barrier(CLK_LOCAL_MEM_FENCE);\n"
-                    "  if (sub == 0 && e < PARTS) {\n"
-                    "    T t = ZERO;\n"
-                    "    for (int k = 0; k < R; ++k) t += sh[lid + k];\n"
-                    "    P[get_group_id(0) * PARTS + e] = t;\n"
-                    "  }\n"
-                    "}\n";
-        } else {
-            body += "  const int lid = get_local_id(0);\n"
-                    "  T acc[K];\n"
-                    "  for (int k = 0; k < K; ++k) acc[k] = ZERO;\n" + load +
-                    "    for (int k = 0; k < K; ++k) {\n"
-                    "      const int e = lid + 256 * k, a = e % MM, b = (e / MM) % MM;\n"
-                    "      if (e < PARTS) for (int r = 0; r < rows; ++r) acc[k] += " + term + ";\n"
-                    "    }\n"
-                    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                    "  }\n"
-                    "  for (int k = 0; k < K; ++k) {\n"
-                    "    const int e = lid + 256 * k;\n"
-                    "    if (e < PARTS) P[get_group_id(0) * PARTS + e] = acc[k];\n"
-                    "  }\n"
-                    "}\n";
-        }
-
+        const std::size_t mm = m * m;
+        const kern::GramPlan gp = kern::gram_plan(n, m, sizeof(T), bil, herm != nullptr);
+        const std::size_t parts = gp.parts, groups = gp.groups;
+        const std::string body = prelude() + gp.src;
         const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, groups * parts * sizeof(T));
         cl_kernel_t k = ctx.kernel(body);
         args(k) << cl_ulong(n) << x.buf << (bil ? y.buf : x.buf) << Pb;
@@ -950,190 +884,6 @@ struct DevOps {
         return g;
     }
 
-    Blk<T> tdot(const M& x, const M& y) {
-        return gram(x, y, true);
-    }
-
-    std::vector<double> colnorms(const M& x) {
-        if (x.buf == qnorm_of) {
-            return qnorm;           // computed with the quasi-QR that made x
-        }
-
-        const Blk<T> h = gram(x, x, false);
-        std::vector<double> o(m);
-
-        for (std::size_t j = 0; j < m; ++j) {
-            o[j] = std::isnan(std::real(h(j, j))) ? NAN : std::sqrt(std::max(0.0, std::real(h(j, j))));
-        }
-
-        return o;
-    }
-
-    /** @brief The largest column norm of x s, from the Hermitian Gram matrix of x */
-    double max_colnorm_of(const M& x, const Blk<T>& s) {
-        const Blk<T> h = gram(x, x, false);
-        const Blk<T> hs = mul(h, s);
-        double best = 0;
-
-        for (std::size_t j = 0; j < s.c; ++j) {
-            T t(0);
-
-            for (std::size_t i = 0; i < m; ++i) {
-                t += conj_of(s(i, j)) * hs(i, j);
-            }
-
-            const double v = std::real(t);
-
-            if (std::isnan(v)) {
-                return NAN;
-            }
-
-            best = std::max(best, std::sqrt(std::max(0.0, v)));
-        }
-
-        return best;
-    }
-
-    /**
-     * @brief From the quasi Gram matrix G = a.' a: R (upper, G = R.' R) and W with a W = q;
-     * a column whose quasi-norm is below 1e-14 gets q = 0, as in qqr(). False when a live
-     * column lost more than 8 digits to cancellation (or became NaN): the block is too
-     * close to rank-deficient for Cholesky QR
-     */
-    static bool quasi_chol(const Blk<T>& G, std::size_t m, Blk<T>& R, Blk<T>& W, std::vector<bool>& dead) {
-        R = Blk<T>(m, m);
-        W = Blk<T>(m, m);
-        dead.assign(m, false);
-        bool ok = true;
-
-        for (std::size_t k = 0; k < m; ++k) {
-            T s = G(k, k);
-
-            for (std::size_t i = 0; i < k; ++i) {
-                s -= R(i, k) * R(i, k);
-            }
-
-            const T rk = std::sqrt(s);
-            R(k, k) = rk;
-            dead[k] = !(std::abs(rk) > 1e-14);
-
-            // (a column that is zero to begin with is the only vanishing one trusted here)
-            if (std::isnan(std::abs(rk)) || (std::abs(G(k, k)) > 1e-28 && std::abs(s) < 1e-8 * std::abs(G(k, k)))) {
-                ok = false;
-            }
-
-            if (!dead[k]) {
-                for (std::size_t j = k + 1; j < m; ++j) {
-                    T t = G(k, j);
-
-                    for (std::size_t i = 0; i < k; ++i) {
-                        t -= R(i, k) * R(i, j);
-                    }
-
-                    R(k, j) = t / rk;
-                }
-            }
-        }
-
-        // q_j = (a_j - sum_{i<j} q_i r_ij) / r_jj, so W = R^-1 over the live columns
-        for (std::size_t j = 0; j < m; ++j) {
-            if (dead[j]) {
-                continue;
-            }
-
-            W(j, j) = T(1);
-
-            for (std::size_t i = 0; i < j; ++i) {
-                if (dead[i] || R(i, j) == T(0)) {
-                    continue;
-                }
-
-                for (std::size_t r = 0; r < m; ++r) {
-                    W(r, j) -= W(r, i) * R(i, j);
-                }
-            }
-
-            for (std::size_t r = 0; r < m; ++r) {
-                W(r, j) /= R(j, j);
-            }
-        }
-
-        return ok;
-    }
-
-    /** @brief The quasi-QR by CholeskyQR2 in the bilinear form, or on the host when ill-conditioned */
-    void qqr(const M& a, M& q, Blk<T>& r) {
-        Blk<T> G, R1, W1, R2, W2;
-        std::vector<bool> d1, d2;
-        auto on_host = [&]() {
-            Blk<T> qh;
-            detail::qqr(download(a), qh, r);
-            q = upload(qh);
-            ++host_qr;
-        };
-        G = gram(a, a, true);
-
-        if (!quasi_chol(G, m, R1, W1, d1)) {
-            on_host();
-            return;
-        }
-
-        const M q1 = comb({{&a, &W1}});
-        const bool both = 2 * m * m <= 256;
-        Blk<T> H;
-        G = gram(q1, q1, true, both ? &H : nullptr);
-
-        // the first pass is good enough when q1 is nearly orthonormal in the bilinear form
-        // (the second pass then gives full accuracy); otherwise the host's Gram-Schmidt
-        double dev = 0;
-
-        for (std::size_t j = 0; j < m; ++j) {
-            for (std::size_t i = 0; i < m; ++i) {
-                if (!d1[i] && !d1[j]) {
-                    dev = std::max(dev, static_cast<double>(std::abs(G(i, j) - (i == j ? T(1) : T(0)))));
-                }
-            }
-        }
-
-        if (!(dev < 1e-6) || !quasi_chol(G, m, R2, W2, d2)) {
-            on_host();
-            return;
-        }
-
-        for (std::size_t k = 0; k < m; ++k) {
-            if (d1[k] || d2[k]) {
-                // a vanished column: q_k = 0 and R keeps the first pass's diagonal, as qqr() does
-                for (std::size_t j = 0; j < m; ++j) {
-                    R2(k, j) = T(0);
-                    R2(j, k) = T(0);
-                    W2(j, k) = T(0);
-                }
-
-                R2(k, k) = T(1);
-            }
-        }
-
-        q = comb({{&q1, &W2}});
-        r = mul(R2, R1);
-
-        if (both) {
-            // |q_k|^2 = w_k' (q1' q1) w_k, w_k the k-th column of W2
-            const Blk<T> hw = mul(H, W2);
-            qnorm.assign(m, 0.0);
-
-            for (std::size_t k = 0; k < m; ++k) {
-                T t(0);
-
-                for (std::size_t i = 0; i < m; ++i) {
-                    t += conj_of(W2(i, k)) * hw(i, k);
-                }
-
-                qnorm[k] = std::sqrt(std::max(0.0, std::real(t)));
-            }
-
-            qnorm_of = q.buf;
-        }
-    }
 };
 
 } // namespace detail

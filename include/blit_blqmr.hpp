@@ -21,6 +21,8 @@
  *          an OpenCL device backend (blit_blqmr_ocl.hpp), selected at run time by
  *          Options::gpu, with a fallback to the host when no OpenCL device with
  *          double precision is present.
+ *          Defining BLIT_CUDA adds a CUDA backend (blit_blqmr_cuda.hpp, cuSPARSE, cuBLAS
+ *          and NVRTC), selected by Options::gpuapi when both are compiled in.
  *
  *          Usage:
  * @code
@@ -291,7 +293,8 @@ struct Options {
     bool verbose = false;       /**< print the convergence message and warnings (stderr) */
     std::size_t blocksize = 0;  /**< solve the right-hand sides in batches of this size (0: all at once; the device takes up to 64) */
     bool rankcheck = true;      /**< check the true residual after convergence (flag 4 on a lost-rank block) */
-    bool gpu = false;           /**< run on the OpenCL device (needs BLIT_OPENCL; falls back to the host) */
+    bool gpu = false;           /**< run on a GPU (needs BLIT_OPENCL or BLIT_CUDA; falls back to the host) */
+    int gpuapi = 0;             /**< with gpu: 0 any compiled-in API (CUDA first), 1 OpenCL, 2 CUDA */
     int device = 0;             /**< index among the OpenCL devices with double precision */
 };
 
@@ -1652,6 +1655,340 @@ Preconditioner<T> make_preconditioner(const SparseMatrix<T, I>& A, PrecondType t
 
 } // namespace blit
 
+namespace blit {
+namespace detail {
+
+/*===========================================================================*/
+/*  The device-independent part of the GPU backends                          */
+/*===========================================================================*/
+
+/**
+ * @brief Kernel sources shared by the GPU backends, in OpenCL C; the CUDA backend compiles
+ * them with NVRTC after a prelude that maps the OpenCL built-ins (get_local_id, barrier,
+ * __local, ...) onto CUDA's. The backend prepends T, MUL, CONJ, DIV, ZERO and MM (the block width)
+ */
+namespace kern {
+
+/** @brief The Gram kernel of the GPU backends and its launch size (see DevOps::gram) */
+struct GramPlan {
+    std::size_t parts = 0, groups = 0;
+    std::string src;
+};
+
+inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool bil, bool herm) {
+    const std::size_t mm = m * m, parts = herm ? 2 * mm : mm, R = std::max<std::size_t>(1, 256 / parts);
+    const std::size_t K = parts <= 256 ? 1 : 2;   // 1: items per entry; 2: entries (tiles) per item
+    const std::size_t ch = std::min<std::size_t>(256, 32768 / (2 * m * tsize));
+    const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), 224);
+    const std::string term = herm ? "e < MM * MM ? MUL(xs[r + a * CH], ys[r + b * CH]) : MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])" :
+                             bil ? "MUL(xs[r + a * CH], ys[r + b * CH])" : "MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])";
+    const std::string load = std::string("  const ulong G = get_num_groups(0);\n") +
+                             "  for (ulong c0 = get_group_id(0) * CH; c0 < n; c0 += G * CH) {\n"
+                             "    const int rows = (int)min((ulong)CH, n - c0);\n"
+                             "    for (int q = lid; q < rows * MM; q += 256) {\n"
+                             "      const int r = q % rows, c = q / rows;\n"
+                             "      xs[r + c * CH] = X[c0 + r + c * n];\n" +
+                             std::string(bil ? "      ys[r + c * CH] = Y[c0 + r + c * n];\n" : "") +
+                             "    }\n"
+                             "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+    std::string body = "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
+                       "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) + "\n"
+                       "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
+                       "void blit_k(const ulong n, __global const T* X, __global const T* Y, __global T* P) {\n"
+                       "  __local T xs[CH * MM], ys[CH * MM];\n";
+
+    if (K == 1) {
+        body += "  __local T sh[256];\n"
+                "  const int lid = get_local_id(0), e = lid / R, sub = lid % R;\n"
+                "  const int a = e % MM, b = (e / MM) % MM;\n"
+                "  T acc = ZERO;\n" + load +
+                "    if (e < PARTS) {\n"
+                "      for (int r = sub; r < rows; r += R) acc += " + term + ";\n"
+                "    }\n"
+                "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+                "  }\n"
+                "  sh[lid] = acc;\n"
+                "  barrier(CLK_LOCAL_MEM_FENCE);\n"
+                "  if (sub == 0 && e < PARTS) {\n"
+                "    T t = ZERO;\n"
+                "    for (int k = 0; k < R; ++k) t += sh[lid + k];\n"
+                "    P[get_group_id(0) * PARTS + e] = t;\n"
+                "  }\n"
+                "}\n";
+    } else {
+        // more entries than items: each item forms a TL x TL tile of one of the H result
+        // matrices (x.' y or x' x, and x' x with herm), reusing every value it loads TL times
+        const std::size_t H = herm ? 2 : 1;
+        std::size_t tl = 1;
+
+        while (H * ((m + tl - 1) / tl) * ((m + tl - 1) / tl) > 256) {
+            ++tl;
+        }
+
+        const std::size_t nt = (m + tl - 1) / tl;
+        body += "#define TL " + std::to_string(tl) + "\n#define NT " + std::to_string(nt) + "\n"
+                "  const int lid = get_local_id(0), h = lid / (NT * NT), a0 = (lid % NT) * TL, b0 = ((lid / NT) % NT) * TL;\n"
+                "  const bool live = lid < " + std::to_string(H) + " * NT * NT;\n"
+                "  T acc[TL][TL];\n"
+                "  for (int i = 0; i < TL; ++i) for (int j = 0; j < TL; ++j) acc[i][j] = ZERO;\n" + load +
+                "    if (live) for (int r = 0; r < rows; ++r) {\n"
+                "      T u[TL], w[TL];\n"
+                "      for (int i = 0; i < TL; ++i) {\n"
+                "        const int a = a0 + i < MM ? a0 + i : MM - 1, b = b0 + i < MM ? b0 + i : MM - 1;\n" +
+                std::string(herm ? "        u[i] = h == 0 ? xs[r + a * CH] : CONJ(xs[r + a * CH]);\n"
+                            "        w[i] = h == 0 ? ys[r + b * CH] : xs[r + b * CH];\n" :
+                            bil ? "        u[i] = xs[r + a * CH];\n        w[i] = ys[r + b * CH];\n" :
+                            "        u[i] = CONJ(xs[r + a * CH]);\n        w[i] = xs[r + b * CH];\n") +
+                "      }\n"
+                "      for (int i = 0; i < TL; ++i) for (int j = 0; j < TL; ++j) acc[i][j] += MUL(u[i], w[j]);\n"
+                "    }\n"
+                "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+                "  }\n"
+                "  if (live) for (int i = 0; i < TL; ++i) for (int j = 0; j < TL; ++j) {\n"
+                "    const int a = a0 + i, b = b0 + j;\n"
+                "    if (a < MM && b < MM) P[get_group_id(0) * PARTS + h * MM * MM + a + b * MM] = acc[i][j];\n"
+                "  }\n"
+                "}\n";
+    }
+
+    GramPlan gp;
+    gp.parts = parts;
+    gp.groups = groups;
+    gp.src = body;
+    return gp;
+}
+
+} // namespace kern
+
+/**
+ * @brief Block operations shared by the GPU backends (OpenCL: DevOps, CUDA: CudaOps), written
+ * over the backend's primitives (CRTP): D supplies fresh(), upload(), download(), apply(),
+ * pre(), comb_into(), gram(), herm_in_gram(m), and the members P, m, launches, syncs,
+ * host_qr, qnorm and qnorm_of; M is the backend's n x m device block (with a buf member)
+ */
+template<class D, class T, class M>
+struct GpuOpsBase {
+    D& self() {
+        return static_cast<D&>(*this);
+    }
+
+    Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
+                  bool talk) {
+        self().m = B.c;
+        self().launches = self().syncs = self().host_qr = 0;
+        self().qnorm_of.reset();
+        Result<T> r = solve<T>(self(), B, x0, x0_zero, tol, maxit, self().P.isprecond, quasires, rankcheck, talk);
+        r.device = true;
+        r.launches = self().launches;
+        r.syncs = self().syncs;
+        r.host_qr = self().host_qr;
+        return r;
+    }
+
+    void acc(M& y, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
+        self().comb_into(y, true, terms);
+    }
+
+    M comb(std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
+        M y = self().fresh();
+        self().comb_into(y, false, terms);
+        return y;
+    }
+
+    M minus(const M& x, const M& y) {
+        const Blk<T> I = Blk<T>::eye(self().m), nI = neg(I);
+        return comb({{&x, &I}, {&y, &nI}});
+    }
+
+    Blk<T> tdot(const M& x, const M& y) {
+        return self().gram(x, y, true);
+    }
+
+    std::vector<double> colnorms(const M& x) {
+        if (x.buf == self().qnorm_of) {
+            return self().qnorm;           // computed with the quasi-QR that made x
+        }
+
+        const Blk<T> h = self().gram(x, x, false);
+        std::vector<double> o(self().m);
+
+        for (std::size_t j = 0; j < self().m; ++j) {
+            o[j] = std::isnan(std::real(h(j, j))) ? NAN : std::sqrt(std::max(0.0, std::real(h(j, j))));
+        }
+
+        return o;
+    }
+
+    /** @brief The largest column norm of x s, from the Hermitian Gram matrix of x */
+    double max_colnorm_of(const M& x, const Blk<T>& s) {
+        const Blk<T> h = self().gram(x, x, false);
+        const Blk<T> hs = mul(h, s);
+        double best = 0;
+
+        for (std::size_t j = 0; j < s.c; ++j) {
+            T t(0);
+
+            for (std::size_t i = 0; i < self().m; ++i) {
+                t += conj_of(s(i, j)) * hs(i, j);
+            }
+
+            const double v = std::real(t);
+
+            if (std::isnan(v)) {
+                return NAN;
+            }
+
+            best = std::max(best, std::sqrt(std::max(0.0, v)));
+        }
+
+        return best;
+    }
+
+    /**
+     * @brief From the quasi Gram matrix G = a.' a: R (upper, G = R.' R) and W with a W = q;
+     * a column whose quasi-norm is below 1e-14 gets q = 0, as in qqr(). False when a live
+     * column lost more than 8 digits to cancellation (or became NaN): the block is too
+     * close to rank-deficient for Cholesky QR
+     */
+    static bool quasi_chol(const Blk<T>& G, std::size_t m, Blk<T>& R, Blk<T>& W, std::vector<bool>& dead) {
+        R = Blk<T>(m, m);
+        W = Blk<T>(m, m);
+        dead.assign(m, false);
+        bool ok = true;
+
+        for (std::size_t k = 0; k < m; ++k) {
+            T s = G(k, k);
+
+            for (std::size_t i = 0; i < k; ++i) {
+                s -= R(i, k) * R(i, k);
+            }
+
+            const T rk = std::sqrt(s);
+            R(k, k) = rk;
+            dead[k] = !(std::abs(rk) > 1e-14);
+
+            // (a column that is zero to begin with is the only vanishing one trusted here)
+            if (std::isnan(std::abs(rk)) || (std::abs(G(k, k)) > 1e-28 && std::abs(s) < 1e-8 * std::abs(G(k, k)))) {
+                ok = false;
+            }
+
+            if (!dead[k]) {
+                for (std::size_t j = k + 1; j < m; ++j) {
+                    T t = G(k, j);
+
+                    for (std::size_t i = 0; i < k; ++i) {
+                        t -= R(i, k) * R(i, j);
+                    }
+
+                    R(k, j) = t / rk;
+                }
+            }
+        }
+
+        // q_j = (a_j - sum_{i<j} q_i r_ij) / r_jj, so W = R^-1 over the live columns
+        for (std::size_t j = 0; j < m; ++j) {
+            if (dead[j]) {
+                continue;
+            }
+
+            W(j, j) = T(1);
+
+            for (std::size_t i = 0; i < j; ++i) {
+                if (dead[i] || R(i, j) == T(0)) {
+                    continue;
+                }
+
+                for (std::size_t r = 0; r < m; ++r) {
+                    W(r, j) -= W(r, i) * R(i, j);
+                }
+            }
+
+            for (std::size_t r = 0; r < m; ++r) {
+                W(r, j) /= R(j, j);
+            }
+        }
+
+        return ok;
+    }
+
+    /** @brief The quasi-QR by CholeskyQR2 in the bilinear form, or on the host when ill-conditioned */
+    void qqr(const M& a, M& q, Blk<T>& r) {
+        Blk<T> G, R1, W1, R2, W2;
+        std::vector<bool> d1, d2;
+        auto on_host = [&]() {
+            Blk<T> qh;
+            detail::qqr(self().download(a), qh, r);
+            q = self().upload(qh);
+            ++self().host_qr;
+        };
+        G = self().gram(a, a, true);
+
+        if (!quasi_chol(G, self().m, R1, W1, d1)) {
+            on_host();
+            return;
+        }
+
+        const M q1 = comb({{&a, &W1}});
+        const bool both = D::herm_in_gram(self().m);
+        Blk<T> H;
+        G = self().gram(q1, q1, true, both ? &H : nullptr);
+
+        // the first pass is good enough when q1 is nearly orthonormal in the bilinear form
+        // (the second pass then gives full accuracy); otherwise the host's Gram-Schmidt
+        double dev = 0;
+
+        for (std::size_t j = 0; j < self().m; ++j) {
+            for (std::size_t i = 0; i < self().m; ++i) {
+                if (!d1[i] && !d1[j]) {
+                    dev = std::max(dev, static_cast<double>(std::abs(G(i, j) - (i == j ? T(1) : T(0)))));
+                }
+            }
+        }
+
+        if (!(dev < 1e-6) || !quasi_chol(G, self().m, R2, W2, d2)) {
+            on_host();
+            return;
+        }
+
+        for (std::size_t k = 0; k < self().m; ++k) {
+            if (d1[k] || d2[k]) {
+                // a vanished column: q_k = 0 and R keeps the first pass's diagonal, as qqr() does
+                for (std::size_t j = 0; j < self().m; ++j) {
+                    R2(k, j) = T(0);
+                    R2(j, k) = T(0);
+                    W2(j, k) = T(0);
+                }
+
+                R2(k, k) = T(1);
+            }
+        }
+
+        q = comb({{&q1, &W2}});
+        r = mul(R2, R1);
+
+        if (both) {
+            // |q_k|^2 = w_k' (q1' q1) w_k, w_k the k-th column of W2
+            const Blk<T> hw = mul(H, W2);
+            self().qnorm.assign(self().m, 0.0);
+
+            for (std::size_t k = 0; k < self().m; ++k) {
+                T t(0);
+
+                for (std::size_t i = 0; i < self().m; ++i) {
+                    t += conj_of(W2(i, k)) * hw(i, k);
+                }
+
+                self().qnorm[k] = std::sqrt(std::max(0.0, std::real(t)));
+            }
+
+            self().qnorm_of = q.buf;
+        }
+    }
+};
+
+} // namespace detail
+} // namespace blit
+
 /*===========================================================================*/
 /*  The OpenCL device backend (optional)                                     */
 /*===========================================================================*/
@@ -1661,6 +1998,81 @@ Preconditioner<T> make_preconditioner(const SparseMatrix<T, I>& A, PrecondType t
 #ifdef BLIT_OPENCL
     #include "blit_blqmr_ocl.hpp"
 #endif
+
+#ifdef BLIT_CUDA
+    #include "blit_blqmr_cuda.hpp"
+#endif
+
+namespace blit {
+namespace detail {
+
+/** @brief A GPU backend behind one interface (the driver picks OpenCL or CUDA at run time) */
+template<class T>
+struct DeviceSolver {
+    virtual ~DeviceSolver() {}
+    virtual Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
+                          bool talk) = 0;
+    virtual std::size_t max_cols() const = 0;
+};
+
+template<class T, class Ops>
+struct DeviceSolverOf : DeviceSolver<T> {
+    Ops ops;
+    DeviceSolverOf(const Operator<T>& op, const PrecondSetup<T>& P, int device) : ops(op, P, device) {}
+    Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
+                  bool talk) override {
+        return ops.run(B, x0, x0_zero, tol, maxit, quasires, rankcheck, talk);
+    }
+    std::size_t max_cols() const override {
+        return Ops::max_cols;
+    }
+};
+
+/** @brief The GPU backend for opt (nullptr, with a warning, when none is usable) */
+template<class T>
+std::unique_ptr<DeviceSolver<T>> make_device(const Operator<T>& op, const PrecondSetup<T>& P, const Options<T>& opt) {
+    std::string why;
+#ifdef BLIT_CUDA
+
+    if (opt.gpuapi == 0 || opt.gpuapi == 2) {
+        try {
+            if (cuda::Context::get(opt.device).ok()) {
+                return std::unique_ptr<DeviceSolver<T>>(new DeviceSolverOf<T, CudaOps<T>>(op, P, opt.device));
+            }
+
+            why = cuda::Context::get(opt.device).why();
+        } catch (const std::exception& e) {
+            why = std::string("CUDA setup failed (") + e.what() + ")";
+        }
+    }
+
+#endif
+#ifdef BLIT_OPENCL
+
+    if (opt.gpuapi == 0 || opt.gpuapi == 1) {
+        try {
+            if (ocl::Context::get(opt.device).ok()) {
+                return std::unique_ptr<DeviceSolver<T>>(new DeviceSolverOf<T, DevOps<T>>(op, P, opt.device));
+            }
+
+            why = ocl::Context::get(opt.device).why();
+        } catch (const std::exception& e) {
+            why = std::string("OpenCL setup failed (") + e.what() + ")";
+        }
+    }
+
+#endif
+
+    if (why.empty()) {
+        why = "built without the requested GPU API (BLIT_OPENCL, BLIT_CUDA)";
+    }
+
+    std::fprintf(stderr, "blit::blqmr warning: %s; solving on the host\n", why.c_str());
+    return nullptr;
+}
+
+} // namespace detail
+} // namespace blit
 
 namespace blit {
 
@@ -1689,36 +2101,16 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
     std::size_t bs = opt.blocksize ? opt.blocksize : nrhs;
     bool device = opt.gpu;
 
-#ifdef BLIT_OPENCL
-    std::unique_ptr<DevOps<T>> dev;
+    std::unique_ptr<DeviceSolver<T>> dev;
 
     if (device) {
-        try {
-            if (!ocl::Context::get(opt.device).ok()) {
-                std::fprintf(stderr, "blit::blqmr warning: %s; solving on the host\n", ocl::Context::get(opt.device).why().c_str());
-                device = false;
-            } else {
-                dev.reset(new DevOps<T>(op, P, opt.device));
-            }
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "blit::blqmr warning: OpenCL setup failed (%s); solving on the host\n", e.what());
-            device = false;
-            dev.reset();
-        }
+        dev = make_device(op, P, opt);
+        device = dev != nullptr;
     }
 
-    if (device && bs > DevOps<T>::max_cols) {
-        bs = DevOps<T>::max_cols;   // the device kernels take blocks of up to 64 columns
+    if (device && bs > dev->max_cols()) {
+        bs = dev->max_cols();       // the widest block of one device solve (64 with OpenCL)
     }
-
-#else
-
-    if (device) {
-        std::fprintf(stderr, "blit::blqmr warning: built without BLIT_OPENCL; solving on the host\n");
-        device = false;
-    }
-
-#endif
 
     out.device = device;
     const bool whole = bs >= nrhs;
@@ -1747,20 +2139,16 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
         Result<T> r;
         bool done = false;
 
-#ifdef BLIT_OPENCL
-
         if (device) {
             try {
                 r = dev->run(Bb, x0b, x0_zero, opt.tol, maxit, !opt.residual, opt.rankcheck, talk);
                 done = true;
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "blit::blqmr warning: OpenCL error (%s); solving on the host\n", e.what());
+                std::fprintf(stderr, "blit::blqmr warning: GPU error (%s); solving on the host\n", e.what());
                 device = false;
                 out.device = false;
             }
         }
-
-#endif
 
         if (!done) {
             r = host_solve(op, P, Bb, x0b, x0_zero, opt.tol, maxit, !opt.residual, opt.rankcheck, talk);

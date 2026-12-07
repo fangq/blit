@@ -6,6 +6,7 @@
 #  make ocl        build and run the tests with the OpenCL backend (-DBLIT_OPENCL)
 #  make fortran    also cross-check with Blit's Fortran solver, built from ../../src
 #                  into build/fortran (needs gfortran, UMFPACK, LAPACK and BLAS)
+#  make cuda       the tests with the CUDA backend (-DBLIT_CUDA; CUDA_PATH, default /usr/local/cuda)
 #  make blas       the host tests with -DBLIT_USE_BLAS (BLASLIB, default -lopenblas)
 #  make bench      timing: host (1 thread, OpenMP) vs the OpenCL device
 #  make quick      the OpenCL tests on smaller systems
@@ -33,11 +34,17 @@ FSRC     := blit_const blit_matrixutil blit_sparseutil blit_ilupcond blit_blqmr 
 FOBJS    := $(addprefix $(FBUILD)/, $(addsuffix .o, $(FSRC))) $(FBUILD)/umf4_f77wrapper.o $(FBUILD)/blit_blas_threads.o
 FLIBS    := -lumfpack -llapack -lblas -lgfortran
 BLASLIB  ?= -lopenblas
+CUDA_PATH ?= /usr/local/cuda
+CUDAFLAGS := -isystem $(CUDA_PATH)/include
+CUDALIBS  := -L$(CUDA_PATH)/lib64 -lcudart -lcublas -lcusparse -lnvrtc -lcuda
 
 all: test
 
 test: $(BINDIR)/blqmr_test
 	./$(BINDIR)/blqmr_test
+
+cuda: $(BINDIR)/blqmr_test_cuda
+	./$(BINDIR)/blqmr_test_cuda
 
 blas: $(BINDIR)/blqmr_test_blas
 	./$(BINDIR)/blqmr_test_blas
@@ -59,6 +66,9 @@ $(BINDIR):
 
 $(BINDIR)/blqmr_test: blqmr_test.cpp $(HEADERS) | $(BINDIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) -o $@ $<
+
+$(BINDIR)/blqmr_test_cuda: blqmr_test.cpp $(HEADERS) ../../include/blit_blqmr_cuda.hpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -DBLIT_CUDA $(CUDAFLAGS) $(INCLUDE) -o $@ $< $(CUDALIBS)
 
 $(BINDIR)/blqmr_test_blas: blqmr_test.cpp $(HEADERS) | $(BINDIR)
 	$(CXX) $(CXXFLAGS) -DBLIT_USE_BLAS $(INCLUDE) -o $@ $< $(BLASLIB)

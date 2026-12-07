@@ -311,14 +311,20 @@ int main(int argc, char** argv) {
         use_octave = use_octave && std::strcmp(argv[i], "--no-octave");
     }
 
-#ifdef BLIT_OPENCL
+#if defined(BLIT_CUDA)
+    {
+        blit::cuda::Context& c = blit::cuda::Context::get(0);
+        g_device = c.ok();
+        std::printf("CUDA device: %s\n", g_device ? c.name().c_str() : c.why().c_str());
+    }
+#elif defined(BLIT_OPENCL)
     {
         blit::ocl::Context& c = blit::ocl::Context::get(0);
         g_device = c.ok();
         std::printf("OpenCL device: %s\n", g_device ? c.name().c_str() : c.why().c_str());
     }
 #else
-    std::printf("built without BLIT_OPENCL: host tests only\n");
+    std::printf("built without BLIT_OPENCL or BLIT_CUDA: host tests only\n");
 #endif
 
     const std::size_t s2 = quick ? 60 : 100, s3 = quick ? 16 : 30;
@@ -606,6 +612,9 @@ int main(int argc, char** argv) {
         const std::size_t mw = 70;
         const std::vector<double> B = rhs<double>(spd.n, mw);
         od.gpu = true;
+#ifdef BLIT_CUDA
+        od.blocksize = 64;      // CUDA takes wider blocks; compare the same batches
+#endif
         const blit::Result<double> r = blit::blqmr(view(spd), B.data(), mw, od);
         od.gpu = false;
         od.blocksize = 64;

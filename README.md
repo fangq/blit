@@ -22,7 +22,7 @@
 - [MATLAB Interface](#matlab-interface)
 - [Fortran Interface](#fortran-interface)
 - [C++ Interface](#c-interface)
-- [C++ Header-Only Solver (CPU and OpenCL GPU)](#c-header-only-solver-cpu-and-opencl-gpu)
+- [C++ Header-Only Solver (CPU, OpenCL and CUDA GPUs)](#c-header-only-solver-cpu-opencl-and-cuda-gpus)
 - [Preconditioning Guide](#preconditioning-guide)
 - [Benchmarks](#benchmarks)
 - [Performance Optimization](#performance-optimization)
@@ -742,7 +742,7 @@ g++ -o myprogram myprogram.cpp $(pkg-config --cflags --libs blit)
 
 ---
 
-## C++ Header-Only Solver (CPU and OpenCL GPU)
+## C++ Header-Only Solver (CPU, OpenCL and CUDA GPUs)
 
 `include/blit_blqmr.hpp` is a self-contained C++ implementation of the same block QMR
 algorithm (the recurrences, defaults, stopping rules and return flags of the Fortran solver
@@ -753,6 +753,13 @@ compressed rows, the quasi-QR is CholeskyQR2 with the bilinear form, and diagona
 triangular (ILU/IC) preconditioners are applied on the device. OpenCL is loaded at run time
 (no `-lOpenCL` at link time); without a device with double precision the solve falls back to
 the CPU with a warning.
+
+Defining `BLIT_CUDA` adds a CUDA backend (`include/blit_blqmr_cuda.hpp`) with the same recurrence:
+sparse products by cuSPARSE (`SpMM`), block combinations and wide Gram matrices by cuBLAS, triangular
+preconditioners by cuSPARSE `SpSM`, and the narrow Gram matrices by the OpenCL backend's reduction
+kernel compiled at run time with NVRTC; it needs no CUDA compiler (link `-lcudart -lcublas -lcusparse
+-lnvrtc -lcuda`). With both backends compiled in, `opt.gpuapi` selects one (0: CUDA first, 1: OpenCL,
+2: CUDA).
 
 ### Usage
 
@@ -789,10 +796,13 @@ blit::Result<cd> res = blit::blqmr(A, B, nrhs, opt);   // B: n x nrhs, column-ma
 ```bash
 g++ -std=c++17 -O3 -march=native -fopenmp -Iinclude myprog.cpp            # CPU only (OpenMP threads)
 g++ -std=c++17 -O2 -fopenmp -DBLIT_USE_BLAS -Iinclude myprog.cpp -lopenblas   # CPU block products through BLAS
-g++ -std=c++17 -O2 -fopenmp -Iinclude -DBLIT_OPENCL myprog.cpp -ldl         # with the GPU backend
+g++ -std=c++17 -O2 -fopenmp -Iinclude -DBLIT_OPENCL myprog.cpp -ldl         # with the OpenCL backend
+g++ -std=c++17 -O2 -fopenmp -Iinclude -DBLIT_CUDA -isystem /usr/local/cuda/include myprog.cpp \
+    -L/usr/local/cuda/lib64 -lcudart -lcublas -lcusparse -lnvrtc -lcuda       # with the CUDA backend
 
 make -C cpp/test            # host tests, cross-checked with matlab/blqmr.m when octave is installed
 make -C cpp/test ocl        # the same tests on the OpenCL device
+make -C cpp/test cuda       # the same tests with the CUDA backend (CUDA_PATH=/usr/local/cuda)
 make -C cpp/test blas       # the host tests with -DBLIT_USE_BLAS
 make -C cpp/test fortran    # cross-check with the Fortran solver (needs gfortran, UMFPACK, LAPACK)
 make -C cpp/test bench      # timing: host (1 thread, all threads) vs the device
