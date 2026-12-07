@@ -134,7 +134,8 @@ void solve_case(const System<T>& s, std::size_t m, blit::Options<T> opt, const c
         if (hard) {
             // a sensitive Lanczos process (indefinite, or a long run with a large block): the
             // different rounding (CholeskyQR2, summation orders) grows over the iterations
-            CHECK(std::abs(d.iter - h.iter) <= h.iter / 4 + 1, "%s: device iter %d vs host %d", what, d.iter, h.iter);
+            // (it may also converge sooner on one of them: only a much slower device run is an error)
+            CHECK(d.iter <= h.iter + h.iter / 4 + 1, "%s: device iter %d vs host %d", what, d.iter, h.iter);
             CHECK(diff <= 1e3 * opt.tol, "%s: device/host difference %.2e", what, diff);
         } else {
             CHECK(std::abs(d.iter - h.iter) <= 1, "%s: device iter %d vs host %d", what, d.iter, h.iter);

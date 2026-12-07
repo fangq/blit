@@ -80,9 +80,10 @@ typedef struct _cl_event* cl_event;
 
 enum : cl_uint {
     PLATFORM_NAME = 0x0902, DEVICE_MAX_COMPUTE_UNITS = 0x1002, DEVICE_LOCAL_MEM_SIZE = 0x1023,
-    DEVICE_NAME = 0x102B, DEVICE_EXTENSIONS = 0x1030, CONTEXT_PLATFORM = 0x1084, PROGRAM_BUILD_LOG = 0x1183
+    DEVICE_NAME = 0x102B, DEVICE_EXTENSIONS = 0x1030, CONTEXT_PLATFORM = 0x1084, PROGRAM_BUILD_LOG = 0x1183,
+    DEVICE_TYPE_INFO = 0x1000
 };
-const cl_ulong DEVICE_TYPE_ALL = 0xFFFFFFFF, MEM_READ_WRITE = 1;
+const cl_ulong DEVICE_TYPE_ALL = 0xFFFFFFFF, DEVICE_TYPE_GPU = 4, DEVICE_TYPE_ACCELERATOR = 8, MEM_READ_WRITE = 1;
 
 /** \brief Function pointers resolved from the ICD loader */
 struct Api {
@@ -270,6 +271,9 @@ class Context {
         std::vector<cl_platform_id> plats(np);
         api_.GetPlatformIDs(np, plats.data(), nullptr);
         int seen = 0;
+        // the devices with double precision, GPUs and accelerators first (a CPU platform such as
+        // PoCL may come before the GPU's), each group in platform order
+        std::vector<std::pair<cl_platform_id, cl_device_id>> gpus, others;
 
         for (cl_platform_id p : plats) {
             cl_uint nd = 0;
@@ -282,9 +286,24 @@ class Context {
             api_.GetDeviceIDs(p, DEVICE_TYPE_ALL, nd, devs.data(), nullptr);
 
             for (cl_device_id d : devs) {
-                const std::string ext = info(d, DEVICE_EXTENSIONS);
+                if (info(d, DEVICE_EXTENSIONS).find("cl_khr_fp64") == std::string::npos) {
+                    continue;
+                }
 
-                if (ext.find("cl_khr_fp64") == std::string::npos || seen++ != index) {
+                std::uint64_t type = 0;
+                api_.GetDeviceInfo(d, DEVICE_TYPE_INFO, sizeof(type), &type, nullptr);
+                (type & (DEVICE_TYPE_GPU | DEVICE_TYPE_ACCELERATOR) ? gpus : others).push_back({p, d});
+            }
+        }
+
+        gpus.insert(gpus.end(), others.begin(), others.end());
+
+        for (const auto& pd : gpus) {
+            {
+                cl_platform_id p = pd.first;
+                cl_device_id d = pd.second;
+
+                if (seen++ != index) {
                     continue;
                 }
 

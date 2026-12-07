@@ -221,9 +221,23 @@ class Context {
             code.replace(at, attr.size(), "__launch_bounds__(256)");
         }
 
+        // the device's own architecture when NVRTC knows it: machine code (no driver JIT, so a
+        // driver older than NVRTC works); else PTX for the newest architecture NVRTC knows
+        int narch = 0, best = 0;
+        bool exact = false;
+        check(nvrtcGetNumSupportedArchs(&narch), "nvrtcGetNumSupportedArchs");
+        std::vector<int> archs(static_cast<std::size_t>(std::max(narch, 1)));
+        check(nvrtcGetSupportedArchs(archs.data()), "nvrtcGetSupportedArchs");
+
+        for (int a : archs) {
+            exact = exact || a == cc_;
+            best = a <= cc_ ? std::max(best, a) : best;
+        }
+
         nvrtcProgram prog;
         check(nvrtcCreateProgram(&prog, code.c_str(), "blit_k.cu", 0, nullptr, nullptr), "nvrtcCreateProgram");
-        const std::string arch = "--gpu-architecture=compute_" + std::to_string(cc_);
+        const std::string arch = exact ? "--gpu-architecture=sm_" + std::to_string(cc_) :
+                                 "--gpu-architecture=compute_" + std::to_string(best ? best : cc_);
         const char* opts[] = {arch.c_str(), "--fmad=false"};
         const nvrtcResult r = nvrtcCompileProgram(prog, 2, opts);
 
@@ -236,13 +250,22 @@ class Context {
             throw std::runtime_error("NVRTC: " + log);
         }
 
-        std::size_t nptx = 0;
-        check(nvrtcGetPTXSize(prog, &nptx), "nvrtcGetPTXSize");
-        std::string ptx(nptx, ' ');
-        check(nvrtcGetPTX(prog, &ptx[0]), "nvrtcGetPTX");
+        std::size_t nbin = 0;
+        std::string bin;
+
+        if (exact) {
+            check(nvrtcGetCUBINSize(prog, &nbin), "nvrtcGetCUBINSize");
+            bin.assign(nbin, ' ');
+            check(nvrtcGetCUBIN(prog, &bin[0]), "nvrtcGetCUBIN");
+        } else {
+            check(nvrtcGetPTXSize(prog, &nbin), "nvrtcGetPTXSize");
+            bin.assign(nbin, ' ');
+            check(nvrtcGetPTX(prog, &bin[0]), "nvrtcGetPTX");
+        }
+
         nvrtcDestroyProgram(&prog);
         CUmodule mod;
-        check(cuModuleLoadData(&mod, ptx.c_str()), "cuModuleLoadData");
+        check(cuModuleLoadData(&mod, bin.data()), "cuModuleLoadData");
         modules_.push_back(mod);
         check(cuModuleGetFunction(&f, mod, "blit_k"), "cuModuleGetFunction");
         return f;
