@@ -22,6 +22,7 @@
 - [MATLAB Interface](#matlab-interface)
 - [Fortran Interface](#fortran-interface)
 - [C++ Interface](#c-interface)
+- [C++ Header-Only Solver (CPU and OpenCL GPU)](#c-header-only-solver-cpu-and-opencl-gpu)
 - [Preconditioning Guide](#preconditioning-guide)
 - [Benchmarks](#benchmarks)
 - [Performance Optimization](#performance-optimization)
@@ -740,6 +741,64 @@ g++ -o myprogram myprogram.cpp $(pkg-config --cflags --libs blit)
 ```
 
 ---
+
+## C++ Header-Only Solver (CPU and OpenCL GPU)
+
+`include/blit_blqmr.hpp` is a self-contained C++ implementation of the same block QMR
+algorithm (the recurrences, defaults, stopping rules and return flags of the Fortran solver
+and `matlab/blqmr.m`), for `double` and `std::complex<double>`. It needs no Fortran, BLAS or
+UMFPACK, just a C++14 compiler. Defining `BLIT_OPENCL` adds a GPU backend
+(`include/blit_blqmr_ocl.hpp`): the n x m blocks stay on the device, sparse products use
+compressed rows, the quasi-QR is CholeskyQR2 with the bilinear form, and diagonal or
+triangular (ILU/IC) preconditioners are applied on the device. OpenCL is loaded at run time
+(no `-lOpenCL` at link time); without a device with double precision the solve falls back to
+the CPU with a warning.
+
+### Usage
+
+```cpp
+#define BLIT_OPENCL            // optional: enable the GPU backend
+#include "blit_blqmr.hpp"
+
+using cd = std::complex<double>;
+// A: n x n complex symmetric, compressed columns (base 0; use base 1 for Fortran/MATLAB indices)
+auto A = blit::csc<cd, int>(n, colptr, rowidx, vals, /*base=*/0);
+
+blit::Options<cd> opt;
+opt.tol = 1e-8;                // relative (quasi-)residual
+opt.maxit = 1000;
+opt.precond = blit::Preconditioner<cd>::make_diagonal(d);  // or make_diagonal(d1, d2) (split),
+                               // make_factors(L, U) (e.g. ILU), make_callback(f)
+opt.gpu = true;                // run on the OpenCL device (opt.device selects one)
+
+blit::Result<cd> res = blit::blqmr(A, B, nrhs, opt);   // B: n x nrhs, column-major
+// res.x (n x nrhs), res.flag, res.relres, res.iter, res.resv, res.device
+```
+
+- Matrices: `blit::csc(...)`/`blit::csr(...)` views of 0- or 1-based arrays, an owning
+  `blit::CsrMatrix<T>`, or a dense matrix with `blit::blqmr_dense(A, n, B, nrhs, opt)`.
+- Options: `tol`, `maxit` (negative: min(n, 20), as `blqmr.m`), `precond`, `residual` (stop on the
+  true residual), `blocksize` (solve the right-hand sides in batches), `rankcheck`, `verbose`,
+  `gpu`, `device`, and an initial guess as the last argument of `blqmr`.
+- `flag`: 0 converged, 1 iteration limit, 2 rank-deficient preconditioner, 3 stagnation,
+  4 rank loss of the block (the same codes as the MATLAB and Fortran interfaces).
+
+### Building and testing
+
+```bash
+g++ -std=c++17 -O2 -Iinclude myprog.cpp                        # CPU only
+g++ -std=c++17 -O2 -Iinclude -DBLIT_OPENCL myprog.cpp -ldl     # with the GPU backend
+
+make -C cpp/test            # host tests, cross-checked with matlab/blqmr.m when octave is installed
+make -C cpp/test ocl        # the same tests on the OpenCL device
+make -C cpp/test fortran    # cross-check with the Fortran solver (needs gfortran, UMFPACK, LAPACK)
+make -C cpp/test bench      # timing: host (1 thread, all threads) vs the device
+```
+
+On an NVIDIA TITAN V (complex symmetric FEM-like systems, tolerance 1e-8), the device solves
+were 3-25x faster than one CPU thread and 2-13x faster than 16 threads, e.g. a 7-point 3D
+Laplacian with a complex shift (10^6 unknowns, 4 right-hand sides): 18.4 s (1 thread),
+8.4 s (16 threads), 0.95 s (GPU); results agree with the Fortran solver to about 1e-10.
 
 ## Preconditioning Guide
 
