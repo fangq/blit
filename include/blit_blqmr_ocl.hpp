@@ -428,6 +428,7 @@ inline std::string prelude(bool cplx) {
 /** \brief A sparse matrix in compressed rows on the device */
 struct CsrDev {
     BufPtr ptr, idx, val;
+    BufPtr ptr32, idx32;                    // 32-bit copies for the products (when nnz < 2^32)
     std::uint64_t rows = 0, nnz = 0;
 };
 
@@ -439,6 +440,13 @@ CsrDev csr_upload(Context& c, const CsrMatrix<T>& A) {
     d.ptr = std::make_shared<Buffer>(c, A.ptr.size() * 8, A.ptr.data());
     d.idx = std::make_shared<Buffer>(c, A.idx.size() * 8, A.idx.data());
     d.val = std::make_shared<Buffer>(c, A.val.size() * sizeof(T), A.val.data());
+
+    if (d.nnz < (1ULL << 32) && d.rows < (1ULL << 32)) {
+        const std::vector<std::uint32_t> p32(A.ptr.begin(), A.ptr.end()), i32(A.idx.begin(), A.idx.end());
+        d.ptr32 = std::make_shared<Buffer>(c, std::max<std::size_t>(p32.size(), 1) * 4, p32.data());
+        d.idx32 = std::make_shared<Buffer>(c, std::max<std::size_t>(i32.size(), 1) * 4, i32.data());
+    }
+
     return d;
 }
 
@@ -525,6 +533,7 @@ struct DevOps {
     };
 
     ocl::Context& ctx;
+    ocl::BufPtr xt;   ///< scratch: the row-major copy of a block for the sparse products
     const PrecondSetup<T>& P;
     std::size_t n = 0, m = 0;
     bool dense = false;
@@ -617,7 +626,12 @@ struct DevOps {
         ++launches;
     }
 
-    /** @brief Y = A X: compressed rows (scalar or vector kernel) or the tiled gemm */
+    /**
+     * @brief Y = A X: compressed rows, or the tiled gemm for a dense A. L work items share a
+     * row (coalesced loads of its values and column indices) and each accumulates a chunk of
+     * CB columns, so A is read once per chunk rather than once per column; the L partial
+     * sums are added in local memory
+     */
     M apply(const M& x) {
         M y = fresh();
 
@@ -626,54 +640,70 @@ struct DevOps {
             return y;
         }
 
-        const bool vec = csr.rows > 0 && csr.nnz / csr.rows >= 16;
-        std::string s = prelude() +
-                        "__kernel void blit_k(__global const ulong* ptr, __global const ulong* idx, __global const T* val,\n"
-                        "    __global const T* X, __global T* Y, const ulong rows, const ulong k) {\n";
+        const bool i32 = csr.idx32 != nullptr;
+        const std::uint64_t avg = csr.rows ? (csr.nnz + csr.rows - 1) / csr.rows : 1;
+        std::size_t L = 1;
 
-        if (!vec) {
-            s += "  for (ulong g = get_global_id(0); g < rows * k; g += get_global_size(0)) {\n"
-                 "    const ulong r = g % rows, c = g / rows;\n"
-                 "    __global const T* x = X + c * rows;\n"
-                 "    T acc = ZERO;\n"
-                 "    for (ulong q = ptr[r]; q < ptr[r + 1]; ++q) acc += MUL(val[q], x[idx[q]]);\n"
-                 "    Y[r + c * rows] = acc;\n"
-                 "  }\n}\n";
-        } else {
-            s += "  __local T part[256];\n"
-                 "  const ulong lane = get_local_id(0) % 32, slot = get_local_id(0) / 32, wpg = get_local_size(0) / 32;\n"
-                 "  for (ulong g = get_group_id(0) * wpg + slot; g < ((rows * k + wpg - 1) / wpg) * wpg;"
-                 " g += get_num_groups(0) * wpg) {\n"
-                 "    T acc = ZERO;\n"
-                 "    const bool live = g < rows * k;\n"
-                 "    if (live) {\n"
-                 "      const ulong r = g % rows, c = g / rows;\n"
-                 "      __global const T* x = X + c * rows;\n"
-                 "      for (ulong q = ptr[r] + lane; q < ptr[r + 1]; q += 32) acc += MUL(val[q], x[idx[q]]);\n"
-                 "    }\n"
-                 "    part[get_local_id(0)] = acc;\n"
-                 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                 "    for (uint w = 16; w > 0; w >>= 1) {\n"
-                 "      if (lane < w) part[get_local_id(0)] += part[get_local_id(0) + w];\n"
-                 "      barrier(CLK_LOCAL_MEM_FENCE);\n"
-                 "    }\n"
-                 "    if (live && lane == 0) { const ulong r = g % rows, c = g / rows; Y[r + c * rows] = part[get_local_id(0)]; }\n"
-                 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                 "  }\n}\n";
+        // as many items per row as the largest power of two not above the mean row length (up to 32)
+        while (L < 32 && 2 * L <= avg) {
+            L *= 2;
         }
 
+        const std::size_t CB = std::min<std::size_t>(m, 32768 / (256 * sizeof(T)));
+        const std::string I = i32 ? "uint" : "ulong";
+        const std::string s = prelude() + "#define L " + std::to_string(L) + "\n#define CB " + std::to_string(CB) + "\n"
+                              "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
+                              "void blit_k(__global const " + I + "* ptr, __global const " + I + "* idx, __global const T* val,\n"
+                              "    __global const T* X, __global T* Y, const ulong rows) {\n"
+                              "  __local T part[256 * CB];\n"
+                              "  const uint lid = get_local_id(0), lane = lid % L, slot = lid / L;\n"
+                              "  for (ulong r0 = get_group_id(0) * (256 / L); r0 < rows; r0 += get_num_groups(0) * (256 / L)) {\n"
+                              "    const ulong r = r0 + slot;\n"
+                              "    const bool live = r < rows;\n"
+                              "    const ulong q0 = live ? (ulong)ptr[r] : 0, q1 = live ? (ulong)ptr[r + 1] : 0;\n"
+                              "    for (int c0 = 0; c0 < MM; c0 += CB) {\n"
+                              "      T acc[CB];\n"
+                              "      for (int c = 0; c < CB; ++c) acc[c] = ZERO;\n"
+                              "      for (ulong q = q0 + lane; q < q1; q += L) {\n"
+                              "        const T v = val[q];\n"
+                              "        __global const T* xj = X + (ulong)idx[q] * MM + c0;\n"
+                              "        for (int c = 0; c < CB; ++c) if (c0 + c < MM) acc[c] += MUL(v, xj[c]);\n"
+                              "      }\n"
+                              "      for (int c = 0; c < CB; ++c) part[c * 256 + lid] = acc[c];\n"
+                              "      barrier(CLK_LOCAL_MEM_FENCE);\n"
+                              "      for (uint w = L / 2; w > 0; w >>= 1) {\n"
+                              "        if (lane < w) for (int c = 0; c < CB; ++c) part[c * 256 + lid] += part[c * 256 + lid + w];\n"
+                              "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+                              "      }\n"
+                              "      if (live && lane == 0) for (int c = 0; c < CB; ++c) if (c0 + c < MM) Y[r + (ulong)(c0 + c) * rows] = part[c * 256 + lid];\n"
+                              "      barrier(CLK_LOCAL_MEM_FENCE);\n"
+                              "    }\n"
+                              "  }\n"
+                              "}\n";
+
+        // the block by rows (n x m, row-major), so that a row's m values share cache lines
+        if (!xt) {
+            xt = fresh().buf;
+        }
+
+        cl_kernel_t kt = ctx.kernel(prelude() + "__kernel void blit_k(__global const T* X, __global T* Xt, const ulong n) {\n"
+                                    "  const ulong g = get_global_id(0); if (g >= n * MM) return;\n"
+                                    "  const ulong i = g / MM, c = g % MM;\n"
+                                    "  Xt[g] = X[i + c * n];\n}\n");
+        args(kt) << x.buf->mem() << xt->mem() << cl_ulong(csr.rows);
+        launch(kt, csr.rows * m, 256);
         cl_kernel_t k = ctx.kernel(s);
-        args(k) << csr.ptr << csr.idx << csr.val << x.buf->mem() << y.buf->mem() << cl_ulong(csr.rows) << cl_ulong(m);
-        const std::size_t local = 256;
-        const std::uint64_t work = vec ? csr.rows * m * 32 : csr.rows * m;
-        std::size_t groups = static_cast<std::size_t>((work + local - 1) / local);
-        const std::size_t cap = static_cast<std::size_t>(ctx.compute_units()) * 32;
+        args(k) << (i32 ? csr.ptr32 : csr.ptr) << (i32 ? csr.idx32 : csr.idx) << csr.val << xt->mem() << y.buf->mem()
+                << cl_ulong(csr.rows);
+        const std::size_t rpg = 256 / L;
+        std::size_t groups = static_cast<std::size_t>((csr.rows + rpg - 1) / rpg);
+        const std::size_t cap = static_cast<std::size_t>(ctx.compute_units()) * 64;
 
         if (cap && groups > cap) {
             groups = cap;
         }
 
-        launch(k, groups * local, local);
+        launch(k, groups * 256, 256);
         return y;
     }
 
