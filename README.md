@@ -746,7 +746,7 @@ g++ -o myprogram myprogram.cpp $(pkg-config --cflags --libs blit)
 
 `include/blit_blqmr.hpp` is a self-contained C++ implementation of the same block QMR
 algorithm (the recurrences, defaults, stopping rules and return flags of the Fortran solver
-and `matlab/blqmr.m`), for `double` and `std::complex<double>`. It needs no Fortran, BLAS or
+and `matlab/blqmr.m`), for `double`, `float` and their `std::complex`. It needs no Fortran, BLAS or
 UMFPACK, just a C++14 compiler. Defining `BLIT_OPENCL` adds a GPU backend
 (`include/blit_blqmr_ocl.hpp`): the n x m blocks stay on the device, sparse products use
 compressed rows, the quasi-QR is CholeskyQR2 with the bilinear form, and diagonal or
@@ -787,9 +787,37 @@ blit::Result<cd> res = blit::blqmr(A, B, nrhs, opt);   // B: n x nrhs, column-ma
 - Options: `tol`, `maxit` (negative: min(n, 20), as `blqmr.m`), `precond`, `residual` (stop on the
   true residual), `blocksize` (solve the right-hand sides in batches), `rankcheck`, `verbose`,
   `gpu`, `device`, and an initial guess as the last argument of `blqmr`. On the device, more than 64
-  right-hand sides are solved in batches of 64.
+  right-hand sides (256 with CUDA) are solved in batches of that size.
+- On the device, the batches of `blocksize` run side by side by default (`together`): they are
+  independent block solves (each its own block-diagonal coefficients, convergence test and
+  stop), but they share each sparse product, Gram matrix and block update, so the work of 50
+  right-hand sides in batches of 4 is one solve of width 50 rather than 13 solves of width 4.
+  The results match the batches solved one after another (`together = false`) to rounding.
+  This helps most on small and medium meshes, where a narrow batch cannot fill the GPU.
 - `flag`: 0 converged, 1 iteration limit, 2 rank-deficient preconditioner, 3 stagnation,
   4 rank loss of the block (the same codes as the MATLAB and Fortran interfaces).
+
+### Single and mixed precision
+
+`blit::blqmr` also takes `float` and `std::complex<float>` systems; the vectors, the sparse
+matrix and the device kernels are then single precision (half the memory traffic of the
+double solve, which bounds its speed), while the small m x m QR and inverse of each step run
+in double. Single precision suits real symmetric systems: on the CW benchmark matrices it
+reaches a true relative residual of about 1e-6 in the same number of iterations as double.
+Complex symmetric systems are a poor fit: their Lanczos vectors have unit quasi-norm x.' x
+but Euclidean norms of 1e2 and more, so the bilinear products cancel 4 to 5 of float's 7
+digits; only well-conditioned systems with few right-hand sides converge reliably.
+
+For a `double` or `std::complex<double>` system, `opt.mixed = true` iterates in single precision
+and refines in double: x += A \ (B - A x), each correction a single-precision block QMR solve
+(on the device when `opt.gpu`), until the true relative residual |B - A x| / |B| of every
+column is below `opt.tol`. Tolerances below float's reach (1e-8, 1e-10) are fine. A step solves
+to `opt.mixed_tol` (default max(tol, 1e-4)) or to what its column still needs; at most
+`opt.mixed_steps` steps (10). A column whose step gains less than a factor of 2 (a single-precision
+breakdown) is finished in double from the current x. `res.refine` counts the single-precision
+solves, `res.iter` adds up their iterations, `res.fallback` counts the columns finished in double.
+Note that `opt.tol` is then on the true, unpreconditioned residual, while the double solve stops
+on the (preconditioned) quasi-residual.
 
 ### Building and testing
 

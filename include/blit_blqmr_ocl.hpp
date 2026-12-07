@@ -24,7 +24,7 @@
  *          - sum of X_t S_t (m x m S_t): one work item per row, so a result may
  *            overwrite an input;
  *          - quasi inner products x.' y and Hermitian x' x: a work group stages a chunk
- *            of rows in local memory, the groups' partial sums are added on the host
+ *            of rows in local memory, a second kernel adds the groups' partial sums
  *            in a fixed order (the result does not depend on timing);
  *          - preconditioners: a diagonal divide, and a level-scheduled sparse
  *            triangular solve (all rows of a level at once);
@@ -421,13 +421,14 @@ struct Args {
     }
 };
 
-/** @brief The type definitions and arithmetic every kernel starts with (T double or double2) */
-inline std::string prelude(bool cplx) {
+/** @brief The type definitions and arithmetic every kernel starts with (T double, float, double2 or float2) */
+inline std::string prelude(bool cplx, bool single = false) {
     std::string s = "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#pragma OPENCL FP_CONTRACT OFF\n";
+    s += single ? "typedef float REAL;\n" : "typedef double REAL;\n";
 
     if (cplx) {
-        s += "typedef double2 T;\n"
-             "inline T MUL(T a, T b) { return (T)(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }\n"
+        s += single ? "typedef float2 T;\n" : "typedef double2 T;\n";
+        s += "inline T MUL(T a, T b) { return (T)(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }\n"
              "inline T CONJ(T a) { return (T)(a.x, -a.y); }\n"
              "inline T DIV(T a, T b) {\n"
              "  if (fabs(b.x) >= fabs(b.y)) { const T r = (T)(b.y / b.x, b.x + b.y * (b.y / b.x));\n"
@@ -437,7 +438,7 @@ inline std::string prelude(bool cplx) {
              "}\n"
              "#define ZERO ((T)(0, 0))\n";
     } else {
-        s += "typedef double T;\n#define MUL(a, b) ((a) * (b))\n#define CONJ(a) (a)\n#define DIV(a, b) ((a) / (b))\n"
+        s += "typedef REAL T;\n#define MUL(a, b) ((a) * (b))\n#define CONJ(a) (a)\n#define DIV(a, b) ((a) / (b))\n"
              "#define ZERO ((T)0)\n";
     }
 
@@ -552,7 +553,8 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
     }
 
     static constexpr std::size_t max_cols = 64;   ///< the widest block of one device solve (private arrays of MM)
-    static constexpr bool cplx = !std::is_same<T, double>::value;
+    static constexpr bool cplx = is_cplx<T>::value;
+    static constexpr bool single = sizeof(typename real_of<T>::type) == 4;
     typedef ocl::cl_kernel cl_kernel_t;
     typedef ocl::cl_ulong cl_ulong;
 
@@ -567,6 +569,7 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
     ocl::BufPtr xt;   ///< scratch: the row-major copy of a block for the sparse products
     const PrecondSetup<T>& P;
     std::size_t n = 0, m = 0;
+    std::size_t gw = 0;                     // the width of independent column groups (0: one group)
     bool dense = false;
     ocl::CsrDev csr;
     ocl::BufPtr Ad;
@@ -630,7 +633,7 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
     }
 
     std::string prelude() const {
-        return ocl::prelude(cplx) + "#define MM " + std::to_string(m) + "\n";
+        return ocl::prelude(cplx, single) + "#define MM " + std::to_string(m) + "\n";
     }
 
     ocl::Args args(cl_kernel_t k) {
@@ -825,26 +828,40 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
         return y;
     }
 
-    /** @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t, one work item per row */
+    /** @brief The width of the column groups (gw, or m when the block is not grouped) */
+    std::size_t group_width() const {
+        return gw && gw < m ? gw : m;
+    }
+
+    /**
+     * @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t, one work item per
+     * row; with column groups (block-diagonal s_t) a column takes terms from its own group only
+     */
     void comb_into(M& y, bool accumulate, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
         const std::size_t K = terms.size(), mm = m * m;
         std::vector<T> S(K * mm);
-        std::string body = prelude() + "__kernel void blit_k(const ulong n, __global const T* S, __global T* Y";
+        std::string body = prelude() + "#define GW " + std::to_string(group_width()) +
+                           "\n__kernel void blit_k(const ulong n, __global const T* S, __global T* Y";
 
         for (std::size_t t = 0; t < K; ++t) {
             body += ", __global const T* X" + std::to_string(t);
         }
 
-        body += ") {\n  const ulong i = get_global_id(0); if (i >= n) return;\n  T o[MM];\n"
-                "  for (int c = 0; c < MM; ++c) o[c] = " + std::string(accumulate ? "Y[i + c * n]" : "ZERO") + ";\n";
+        // one column group at a time (a group's result depends on its own columns only, so a
+        // result may still overwrite an input); fixed GW-long loops keep o in registers
+        body += ") {\n  const ulong i = get_global_id(0); if (i >= n) return;\n"
+                "  for (int g0 = 0; g0 < MM; g0 += GW) {\n    T o[GW];\n"
+                "    for (int c = 0; c < GW; ++c) o[c] = " +
+                std::string(accumulate ? "g0 + c < MM ? Y[i + (ulong)(g0 + c) * n] : ZERO" : "ZERO") + ";\n";
 
         for (std::size_t t = 0; t < K; ++t) {
             const std::string ts = std::to_string(t);
-            body += "  for (int j = 0; j < MM; ++j) { const T x = X" + ts + "[i + j * n];\n"
-                    "    for (int c = 0; c < MM; ++c) o[c] += MUL(x, S[" + std::to_string(t * mm) + " + j + c * MM]); }\n";
+            body += "    for (int j = 0; j < GW; ++j) if (g0 + j < MM) { const T x = X" + ts + "[i + (ulong)(g0 + j) * n];\n"
+                    "      for (int c = 0; c < GW; ++c) o[c] += MUL(x, S[" + std::to_string(t * mm) +
+                    " + g0 + j + min(g0 + c, MM - 1) * MM]); }\n";
         }
 
-        body += "  for (int c = 0; c < MM; ++c) Y[i + c * n] = o[c];\n}\n";
+        body += "    for (int c = 0; c < GW; ++c) if (g0 + c < MM) Y[i + (ulong)(g0 + c) * n] = o[c];\n  }\n}\n";
         std::size_t t = 0;
 
         for (const auto& term : terms) {
@@ -866,41 +883,62 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
 
 
     /**
-     * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well. A work group
-     * stages a chunk of rows of x and y in local memory. With up to 256 entries (parts), each
-     * entry has R = 256 / parts items which split the chunk's rows; with more (m > 16, or
-     * m > 11 with herm), each item accumulates K = ceil(parts / 256) entries over all rows.
-     * The groups' partial sums are added on the host in a fixed order
+     * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well; with column
+     * groups only the diagonal blocks (the rest is zero). A work group stages a chunk of rows
+     * of x and y in local memory. With up to 256 entries (parts), each entry has R = 256 / parts
+     * items which split the chunk's rows; with more (m > 16, or m > 11 with herm), each item
+     * forms a tile of entries over all rows. A second kernel adds the groups' partial sums in
+     * a fixed order; all column groups' sums come back in one read
      */
     Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
-        const std::size_t mm = m * m;
-        const kern::GramPlan gp = kern::gram_plan(n, m, sizeof(T), bil, herm != nullptr);
-        const std::size_t parts = gp.parts, groups = gp.groups;
-        const std::string body = prelude() + gp.src;
-        const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, groups * parts * sizeof(T));
-        cl_kernel_t k = ctx.kernel(body);
-        args(k) << cl_ulong(n) << x.buf << (bil ? y.buf : x.buf) << Pb;
-        launch(k, groups * 256, 256);
-        std::vector<T> ps(groups * parts);
-        Pb->download(ps.data(), ps.size() * sizeof(T));
+        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = herm ? 2 : 1;
+        std::vector<std::size_t> c0(ng), wg(ng), soff(ng);
+        std::size_t stotal = 0;
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            c0[g] = g * w;
+            wg[g] = std::min(w, m - g * w);
+            soff[g] = stotal;
+            stotal += H * wg[g] * wg[g];
+        }
+
+        const ocl::BufPtr Sb = std::make_shared<ocl::Buffer>(ctx, stotal * sizeof(T));
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            const kern::GramPlan gp = kern::gram_plan(n, wg[g], sizeof(T), bil, herm != nullptr);
+            const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, gp.groups * gp.parts * sizeof(T));
+            cl_kernel_t k = ctx.kernel(ocl::prelude(cplx, single) + "#define MM " + std::to_string(wg[g]) + "\n" + gp.src);
+            args(k) << cl_ulong(n) << cl_ulong(c0[g]) << x.buf << (bil ? y.buf : x.buf) << Pb << cl_ulong(0);
+            launch(k, gp.groups * 256, 256);
+            cl_kernel_t kr = ctx.kernel(ocl::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
+            args(kr) << Pb << Sb << cl_ulong(0) << cl_ulong(soff[g]);
+            launch(kr, gp.parts, 256);
+        }
+
+        std::vector<T> ps(stotal);
+        Sb->download(ps.data(), ps.size() * sizeof(T));
         ++syncs;
-        Blk<T> g(m, m);
+        Blk<T> r(m, m);
 
         if (herm) {
             *herm = Blk<T>(m, m);
         }
 
-        for (std::size_t q = 0; q < groups; ++q) {
-            for (std::size_t e = 0; e < mm; ++e) {
-                g.a[e] += ps[q * parts + e];
+        for (std::size_t g = 0; g < ng; ++g) {
+            const std::size_t ww = wg[g] * wg[g];
 
-                if (herm) {
-                    herm->a[e] += ps[q * parts + mm + e];
+            for (std::size_t j = 0; j < wg[g]; ++j) {
+                for (std::size_t i = 0; i < wg[g]; ++i) {
+                    r(c0[g] + i, c0[g] + j) = ps[soff[g] + i + j * wg[g]];
+
+                    if (herm) {
+                        (*herm)(c0[g] + i, c0[g] + j) = ps[soff[g] + ww + i + j * wg[g]];
+                    }
                 }
             }
         }
 
-        return g;
+        return r;
     }
 
 };

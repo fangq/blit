@@ -24,6 +24,10 @@
  *          Defining BLIT_CUDA adds a CUDA backend (blit_blqmr_cuda.hpp, cuSPARSE, cuBLAS
  *          and NVRTC), selected by Options::gpuapi when both are compiled in.
  *
+ *          T is double, float or their std::complex. Options::mixed solves a double
+ *          system by single-precision solves of the residual equation, refined in
+ *          double (see drive_mixed).
+ *
  *          Usage:
  * @code
  *   #include "blit_blqmr.hpp"
@@ -90,6 +94,19 @@ extern "C" {
                const int*);
     void zgeru_(const int*, const int*, const std::complex<double>*, const std::complex<double>*, const int*,
                 const std::complex<double>*, const int*, std::complex<double>*, const int*);
+    void sgemm_(const char*, const char*, const int*, const int*, const int*, const float*, const float*, const int*,
+                const float*, const int*, const float*, float*, const int*);
+    void cgemm_(const char*, const char*, const int*, const int*, const int*, const std::complex<float>*,
+                const std::complex<float>*, const int*, const std::complex<float>*, const int*, const std::complex<float>*,
+                std::complex<float>*, const int*);
+    void sgemv_(const char*, const int*, const int*, const float*, const float*, const int*, const float*, const int*,
+                const float*, float*, const int*);
+    void cgemv_(const char*, const int*, const int*, const std::complex<float>*, const std::complex<float>*, const int*,
+                const std::complex<float>*, const int*, const std::complex<float>*, std::complex<float>*, const int*);
+    void sger_(const int*, const int*, const float*, const float*, const int*, const float*, const int*, float*,
+               const int*);
+    void cgeru_(const int*, const int*, const std::complex<float>*, const std::complex<float>*, const int*,
+                const std::complex<float>*, const int*, std::complex<float>*, const int*);
 }
 #endif
 
@@ -292,10 +309,18 @@ struct Options {
     bool residual = false;      /**< true: stop on the true residual B - A x instead of the quasi-residual */
     bool verbose = false;       /**< print the convergence message and warnings (stderr) */
     std::size_t blocksize = 0;  /**< solve the right-hand sides in batches of this size (0: all at once; the device takes up to 64) */
+    bool together = true;       /**< on a device, run the batches of blocksize side by side, sharing each product with A
+                                     (independent block solves; false: one batch after another) */
     bool rankcheck = true;      /**< check the true residual after convergence (flag 4 on a lost-rank block) */
     bool gpu = false;           /**< run on a GPU (needs BLIT_OPENCL or BLIT_CUDA; falls back to the host) */
     int gpuapi = 0;             /**< with gpu: 0 any compiled-in API (CUDA first), 1 OpenCL, 2 CUDA */
     int device = 0;             /**< index among the OpenCL devices with double precision */
+    bool mixed = false;         /**< double or complex<double> only: iterate in single precision and refine x in
+                                     double (x += A \ (B - A x) until the true relative residual |B - A x| / |B|
+                                     of every column is below tol) */
+    double mixed_tol = 0;       /**< with mixed: the tightest tolerance of a single-precision solve (0: max(tol, 1e-4));
+                                     a solve that needs less (the last one) stops sooner */
+    int mixed_steps = 10;       /**< with mixed: the most single-precision solves per column */
 };
 
 /**
@@ -317,6 +342,8 @@ struct Result {
     std::vector<double> resv;
     bool device = false;        /**< true when the device computed it */
     int launches = 0, syncs = 0, host_qr = 0;   /**< device statistics (kernel launches, waits, host quasi-QRs) */
+    int refine = 0;             /**< with Options::mixed: the single-precision solves (iter adds up their iterations) */
+    int fallback = 0;           /**< with Options::mixed: columns finished in double after single precision stalled */
 };
 
 namespace detail {
@@ -327,19 +354,73 @@ namespace detail {
 
 using cd = std::complex<double>;
 
+/** @brief The real type of T (float or double) */
+template<class T> struct real_of {
+    typedef T type;
+};
+template<class R> struct real_of<std::complex<R>> {
+    typedef R type;
+};
+
+/** @brief True for std::complex */
+template<class T> struct is_cplx : std::false_type {};
+template<class R> struct is_cplx<std::complex<R>> : std::true_type {};
+
+/** @brief The single-precision type of T (float or std::complex<float>) */
+template<class T> struct single_of {
+    typedef float type;
+};
+template<class R> struct single_of<std::complex<R>> {
+    typedef std::complex<float> type;
+};
+
+/** @brief The rounding unit of T */
+template<class T>
+constexpr double eps_of() {
+    return static_cast<double>(std::numeric_limits<typename real_of<T>::type>::epsilon());
+}
+
+/** @brief The size below which a quasi-norm or pivot counts as zero (1e-14 in double) */
+template<class T>
+inline double tiny_of() {
+    return 1e-14 * (eps_of<T>() / eps_of<double>());
+}
+
+/** @brief Relative cancellation that CholeskyQR tolerates in one pass (1e-8 in double) */
+template<class T>
+inline double chol_loss_of() {
+    return 1e-8 * std::sqrt(eps_of<T>() / eps_of<double>());
+}
+
 inline double mag2(double x) {
     return x * x;
+}
+
+inline double mag2(float x) {
+    return static_cast<double>(x) * x;
 }
 
 inline double mag2(const cd& x) {
     return std::norm(x);
 }
 
+inline double mag2(const std::complex<float>& x) {
+    return std::norm(std::complex<double>(x));
+}
+
 inline double conj_of(double x) {
     return x;
 }
 
+inline float conj_of(float x) {
+    return x;
+}
+
 inline cd conj_of(const cd& x) {
+    return std::conj(x);
+}
+
+inline std::complex<float> conj_of(const std::complex<float>& x) {
     return std::conj(x);
 }
 
@@ -461,6 +542,33 @@ inline void blas_ger(int m, int n, std::complex<double> alpha, const std::comple
                      std::complex<double>* a, int lda) {
     const int inc = 1;
     zgeru_(&m, &n, &alpha, x, &inc, y, &inc, a, &lda);
+}
+inline void blas_gemm(const char* ta, int m, int n, int k, float alpha, const float* a, int lda, const float* b, int ldb,
+                      float beta, float* c, int ldc) {
+    sgemm_(ta, "N", &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c, &ldc);
+}
+inline void blas_gemm(const char* ta, int m, int n, int k, std::complex<float> alpha, const std::complex<float>* a, int lda,
+                      const std::complex<float>* b, int ldb, std::complex<float> beta, std::complex<float>* c, int ldc) {
+    cgemm_(ta, "N", &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c, &ldc);
+}
+inline void blas_gemv_t(int m, int n, const float* a, int lda, const float* x, float* y) {
+    const float one = 1, zero = 0;
+    const int inc = 1;
+    sgemv_("T", &m, &n, &one, a, &lda, x, &inc, &zero, y, &inc);
+}
+inline void blas_gemv_t(int m, int n, const std::complex<float>* a, int lda, const std::complex<float>* x, std::complex<float>* y) {
+    const std::complex<float> one(1), zero(0);
+    const int inc = 1;
+    cgemv_("T", &m, &n, &one, a, &lda, x, &inc, &zero, y, &inc);
+}
+inline void blas_ger(int m, int n, float alpha, const float* x, const float* y, float* a, int lda) {
+    const int inc = 1;
+    sger_(&m, &n, &alpha, x, &inc, y, &inc, a, &lda);
+}
+inline void blas_ger(int m, int n, std::complex<float> alpha, const std::complex<float>* x, const std::complex<float>* y,
+                     std::complex<float>* a, int lda) {
+    const int inc = 1;
+    cgeru_(&m, &n, &alpha, x, &inc, y, &inc, a, &lda);
 }
 #endif
 
@@ -655,7 +763,7 @@ void qqr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
         const T rk = std::sqrt(dot4(qk, qk, q.r));
         r(k, k) = rk;
 
-        if (std::abs(rk) > 1e-14) {
+        if (std::abs(rk) > tiny_of<T>()) {
             const T inv = T(1) / rk;
 
             for (std::size_t i = 0; i < q.r; ++i) {
@@ -703,9 +811,40 @@ void qqr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
     }
 }
 
+/**
+ * @brief qqr() on each group of gw columns (independent block solves side by side; gw 0 or
+ * >= a.c: the whole block): q column group by column group, r block-diagonal
+ */
+template<class T>
+void qqr_groups(const Blk<T>& a, Blk<T>& q, Blk<T>& r, std::size_t gw) {
+    const std::size_t m = a.c, w = gw && gw < m ? gw : m;
+
+    if (w == m) {
+        qqr(a, q, r);
+        return;
+    }
+
+    q = Blk<T>(a.r, m);
+    r = Blk<T>(m, m);
+
+    for (std::size_t c0 = 0; c0 < m; c0 += w) {
+        const std::size_t cw = std::min(w, m - c0);
+        Blk<T> ag(a.r, cw), qg, rg;
+        std::copy(a.a.begin() + c0 * a.r, a.a.begin() + (c0 + cw) * a.r, ag.a.begin());
+        qqr(ag, qg, rg);
+        std::copy(qg.a.begin(), qg.a.end(), q.a.begin() + c0 * a.r);
+
+        for (std::size_t j = 0; j < cw; ++j) {
+            for (std::size_t i = 0; i < cw; ++i) {
+                r(c0 + i, c0 + j) = rg(i, j);
+            }
+        }
+    }
+}
+
 /** @brief The full Householder QR of a (rows >= cols): q (rows x rows, unitary), r (rows x cols) */
 template<class T>
-void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
+void householder_qr_in(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
     const std::size_t m = a.r, n = a.c;
     r = a;
     q = Blk<T>::eye(m);
@@ -727,14 +866,15 @@ void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
         // v = x + e^{i arg x0} |x| e1, the reflection maps x to -e^{i arg x0} |x| e1
         const T x0 = r(k, k);
         const double ax0 = std::abs(x0);
-        const T phase = ax0 == 0 ? T(1) : x0 / ax0;
+        typedef typename real_of<T>::type R;
+        const T phase = ax0 == 0 ? T(1) : x0 / static_cast<R>(ax0);
         v.assign(m - k, T(0));
 
         for (std::size_t i = k; i < m; ++i) {
             v[i - k] = r(i, k);
         }
 
-        v[0] += phase * norm;
+        v[0] += phase * static_cast<R>(norm);
         double vn2 = 0;
 
         for (const T& t : v) {
@@ -753,7 +893,7 @@ void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
                 s += conj_of(v[i - k]) * r(i, j);
             }
 
-            s *= 2.0 / vn2;
+            s *= static_cast<R>(2.0 / vn2);
 
             for (std::size_t i = k; i < m; ++i) {
                 r(i, j) -= v[i - k] * s;
@@ -767,7 +907,7 @@ void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
                 s += q(i, j) * v[j - k];
             }
 
-            s *= 2.0 / vn2;
+            s *= static_cast<R>(2.0 / vn2);
 
             for (std::size_t j = k; j < m; ++j) {
                 q(i, j) -= s * conj_of(v[j - k]);
@@ -786,7 +926,7 @@ void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
  * in matlab/blqmr.m), so that the update of that iteration is skipped
  */
 template<class T>
-Blk<T> inv_safe(const Blk<T>& a) {
+Blk<T> inv_safe_in(const Blk<T>& a) {
     const std::size_t n = a.r;
     Blk<T> w = a, z = Blk<T>::eye(n);
 
@@ -805,7 +945,7 @@ Blk<T> inv_safe(const Blk<T>& a) {
             }
         }
 
-        if (std::abs(w(piv, k)) < 1e-14) {
+        if (std::abs(w(piv, k)) < tiny_of<T>()) {
             return Blk<T>(n, n);
         }
 
@@ -836,6 +976,44 @@ Blk<T> inv_safe(const Blk<T>& a) {
     }
 
     return z;
+}
+
+/** @brief The double-precision type of T */
+template<class T> struct double_of {
+    typedef double type;
+};
+template<class R> struct double_of<std::complex<R>> {
+    typedef std::complex<double> type;
+};
+
+/** @brief x in another precision */
+template<class W, class T>
+Blk<W> cast_blk(const Blk<T>& x) {
+    Blk<W> o;
+    o.r = x.r;
+    o.c = x.c;
+    o.a.assign(x.a.begin(), x.a.end());
+    return o;
+}
+
+/**
+ * @brief householder_qr_in in double precision: in a single-precision solve the 2m x m
+ * blocks of eq. (48) can reach 1e19 near a breakdown, where float products overflow
+ */
+template<class T>
+void householder_qr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
+    typedef typename double_of<T>::type W;
+    Blk<W> qw, rw;
+    householder_qr_in(cast_blk<W>(a), qw, rw);
+    q = cast_blk<T>(qw);
+    r = cast_blk<T>(rw);
+}
+
+/** @brief inv_safe_in in double precision */
+template<class T>
+Blk<T> inv_safe(const Blk<T>& a) {
+    typedef typename double_of<T>::type W;
+    return cast_blk<T>(inv_safe_in(cast_blk<W>(a)));
 }
 
 /*===========================================================================*/
@@ -1014,6 +1192,7 @@ struct HostOps {
     const Operator<T>* A = nullptr;
     const PrecondSetup<T>* P = nullptr;
     std::size_t n = 0, m = 0;
+    std::size_t gw = 0;             ///< the width of independent column groups (0: one group)
 
     M apply(const M& x) {
         M y(x.r, x.c);
@@ -1063,7 +1242,7 @@ struct HostOps {
     }
 
     void qqr(const M& a, M& q, Blk<T>& r) {
-        detail::qqr(a, q, r);
+        detail::qqr_groups(a, q, r, gw);
     }
 
     std::vector<double> colnorms(const M& x) {
@@ -1082,11 +1261,11 @@ struct HostOps {
         return o;
     }
 
-    /** @brief The largest column norm of x * s */
-    double max_colnorm_of(const M& x, const Blk<T>& s) {
+    /** @brief The column norms of x * s */
+    std::vector<double> colnorms_of(const M& x, const Blk<T>& s) {
         M y(x.r, s.c);
         gemm_acc(y, x, s);
-        return max_colnorm(y);
+        return colnorms(y);
     }
 };
 
@@ -1173,6 +1352,60 @@ Result<T> solve(Ops& ops, const Blk<T>& Bh, const Blk<T>& x0h, bool x0_zero, dou
         }
     }
 
+    // Independent column groups of width gw (the last may be narrower), side by side: every
+    // m x m coefficient is block-diagonal, so each group is its own block solve and the
+    // groups share each product with A. A group that finishes is retired: its vectors are
+    // zeroed (no further work or breakdown) and x keeps its columns
+    const std::size_t gw = ops.gw && ops.gw < m ? ops.gw : m, ng = (m + gw - 1) / gw;
+    auto gbeg = [gw](std::size_t g) {
+        return g * gw;
+    };
+    auto gend = [gw, m](std::size_t g) {
+        return std::min(m, (g + 1) * gw);
+    };
+    auto gmax = [&](const std::vector<double>& v, std::size_t g) {
+        double best = 0;
+
+        for (std::size_t j = gbeg(g); j < gend(g); ++j) {
+            if (std::isnan(v[j])) {
+                return static_cast<double>(NAN);
+            }
+
+            best = std::max(best, v[j]);
+        }
+
+        return best;
+    };
+    auto blk_colnorms = [](const Blk<T>& s) {
+        std::vector<double> o(s.c);
+
+        for (std::size_t j = 0; j < s.c; ++j) {
+            double t = 0;
+
+            for (std::size_t i = 0; i < s.r; ++i) {
+                t += mag2(s(i, j));
+            }
+
+            o[j] = std::sqrt(t);
+        }
+
+        return o;
+    };
+    std::vector<int> gflag(ng, 1), giter(ng, 0);
+    std::vector<double> grel(ng, 1), gq0(ng, 0), gq1(ng, -1);
+    std::vector<char> live(ng, 1);
+    auto summarize = [&]() {
+        res.flag = 0;
+        res.relres = 0;
+        res.iter = 0;
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            res.flag = std::max(res.flag, gflag[g]);
+            res.relres = std::max(res.relres, grel[g]);
+            res.iter = std::max(res.iter, giter[g]);
+        }
+    };
+
     M Q;
     Blk<T> R;
     ops.qqr(vt, Q, R);              // eq (37)
@@ -1185,24 +1418,62 @@ Result<T> solve(Ops& ops, const Blk<T>& Bh, const Blk<T>& x0h, bool x0_zero, dou
 
     Blk<T> taot = mul(omega[idx(1)], beta[idx(1)]);    // eq (39)
     M omegat;
-    double Qres0;
+    auto retire = [&]() {
+        Blk<T> keep(m, m);
 
-    if (quasires) {
-        Qres0 = max_colnorm(taot);  // eq (31)
-    } else {
-        const Blk<T> w = inv_diag(omega[idx(1)]);
-        omegat = ops.comb({{&Q, &w}});
-        Qres0 = max_of(ops.colnorms(vt));          // eq (32)
+        for (std::size_t g = 0; g < ng; ++g) {
+            for (std::size_t j = gbeg(g); live[g] && j < gend(g); ++j) {
+                keep(j, j) = T(1);
+            }
+        }
+
+        for (int k = 0; k < 3; ++k) {
+            v[k] = ops.comb({{&v[k], &keep}});
+            p[k] = ops.comb({{&p[k], &keep}});
+        }
+
+        if (!quasires) {
+            omegat = ops.comb({{&omegat, &keep}});
+        }
+
+        taot = mul(taot, keep);
+    };
+    {
+        std::vector<double> q0;
+
+        if (quasires) {
+            q0 = blk_colnorms(taot);                // eq (31)
+        } else {
+            const Blk<T> w = inv_diag(omega[idx(1)]);
+            omegat = ops.comb({{&Q, &w}});
+            q0 = ops.colnorms(vt);                  // eq (32)
+        }
+
+        bool some = false, all = true;
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            gq0[g] = gmax(q0, g);
+
+            if (gq0[g] < qtol || gq0[g] < 1e-14) {
+                live[g] = 0;
+                gflag[g] = 0;
+                grel[g] = 0;
+                some = true;
+            } else {
+                all = false;
+            }
+        }
+
+        if (all) {
+            summarize();
+            finish();
+            return res;
+        }
+
+        if (some) {
+            retire();
+        }
     }
-
-    if (Qres0 < qtol || Qres0 < 1e-14) {
-        res.flag = 0;
-        res.relres = 0;
-        finish();
-        return res;
-    }
-
-    double Qres1 = -1;
 
     for (int k = 1; k <= maxit; ++k) {
         const std::size_t t3 = idx(k), t3n = idx(k - 1), t3p = idx(k + 1), t3nn = idx(k - 2);
@@ -1250,92 +1521,183 @@ Result<T> solve(Ops& ops, const Blk<T>& Bh, const Blk<T>& x0h, bool x0_zero, dou
             }
         }
 
-        // eq (48): the QR of [zetat; omega(k+1) beta(k+1)] (2m x m)
-        Blk<T> stack(2 * m, m);
+        // eq (48): per group, the QR of [zetat; omega(k+1) beta(k+1)] (2w x w); a retired
+        // group keeps identities (its vectors are zero)
         const Blk<T> ob = mul(omega[t3p], beta[t3p]);
-
-        for (std::size_t j = 0; j < m; ++j) {
-            for (std::size_t i = 0; i < m; ++i) {
-                stack(i, j) = zetat(i, j);
-                stack(i + m, j) = ob(i, j);
-            }
-        }
-
-        Blk<T> QQ, RR;
-        householder_qr(stack, QQ, RR);
-        Blk<T> zeta(m, m);
-
-        for (std::size_t j = 0; j < m; ++j) {
-            for (std::size_t i = 0; i < m; ++i) {
-                zeta(i, j) = RR(i, j);
-            }
-        }
-
-        QQ = ctr(QQ);
+        Blk<T> zinv(m, m);
         Qa[t3] = zmm;
         Qb[t3] = zmm;
         Qc[t3] = zmm;
         Qd[t3] = zmm;
 
-        for (std::size_t j = 0; j < m; ++j) {
-            for (std::size_t i = 0; i < m; ++i) {
-                Qa[t3](i, j) = QQ(i, j);
-                Qb[t3](i, j) = QQ(i, j + m);
-                Qc[t3](i, j) = QQ(i + m, j);
-                Qd[t3](i, j) = QQ(i + m, j + m);
+        for (std::size_t g = 0; g < ng; ++g) {
+            const std::size_t c0 = gbeg(g), w = gend(g) - c0;
+
+            if (!live[g]) {
+                for (std::size_t j = c0; j < c0 + w; ++j) {
+                    Qa[t3](j, j) = Qd[t3](j, j) = zinv(j, j) = T(1);
+                }
+
+                continue;
+            }
+
+            Blk<T> stack(2 * w, w), QQ, RR;
+
+            for (std::size_t j = 0; j < w; ++j) {
+                for (std::size_t i = 0; i < w; ++i) {
+                    stack(i, j) = zetat(c0 + i, c0 + j);
+                    stack(i + w, j) = ob(c0 + i, c0 + j);
+                }
+            }
+
+            householder_qr(stack, QQ, RR);
+            QQ = ctr(QQ);
+            Blk<T> zeta(w, w);
+
+            for (std::size_t j = 0; j < w; ++j) {
+                for (std::size_t i = 0; i < w; ++i) {
+                    zeta(i, j) = RR(i, j);
+                    Qa[t3](c0 + i, c0 + j) = QQ(i, j);
+                    Qb[t3](c0 + i, c0 + j) = QQ(i, j + w);
+                    Qc[t3](c0 + i, c0 + j) = QQ(i + w, j);
+                    Qd[t3](c0 + i, c0 + j) = QQ(i + w, j + w);
+                }
+            }
+
+            const Blk<T> zi = inv_safe(zeta);
+
+            for (std::size_t j = 0; j < w; ++j) {
+                for (std::size_t i = 0; i < w; ++i) {
+                    zinv(c0 + i, c0 + j) = zi(i, j);
+                }
+            }
+        }
+
+        const Blk<T> tau = mul(Qa[t3], taot);      // eq (50)
+
+        // a breakdown (an overflow or NaN in the recurrence) stops before it reaches x
+        {
+            bool fin = true;
+
+            for (const Blk<T>* b : std::initializer_list<const Blk<T>*> {&tau, &zinv}) {
+                for (const T& t : b->a) {
+                    fin = fin && std::isfinite(std::abs(t));
+                }
+            }
+
+            if (!fin) {
+                if (ng > 1) {
+                    res.flag = -1;      // the caller solves these columns one group at a time
+                    return res;
+                }
+
+                res.resv.push_back(NAN);
+                giter[0] = k;
+                grel[0] = std::fabs(gq1[0]) / std::max(std::fabs(gq0[0]), 1e-300);
+
+                if (gq1[0] >= 0 && gq1[0] < qtol * gq0[0]) {
+                    gflag[0] = 0;
+                }
+
+                live[0] = 0;
+                break;
             }
         }
 
         // eq (49): p(k) = (v(k) - p(k-1) eta - p(k-2) theta) / zeta
         {
-            const Blk<T> zinv = inv_safe(zeta);
             const Blk<T> ez = neg(mul(eta, zinv)), tz = neg(mul(theta, zinv));
             p[t3] = ops.comb({{&v[t3], &zinv}, {&p[t3n], &ez}, {&p[t3nn], &tz}});
         }
 
-        const Blk<T> tau = mul(Qa[t3], taot);      // eq (50)
         ops.acc(x, {{&p[t3], &tau}});              // eq (51)
         taot = mul(Qc[t3], taot);                  // eq (52)
-        double Qres;
+        std::vector<double> qc;
 
         if (quasires) {
-            Qres = max_colnorm(taot);
+            qc = blk_colnorms(taot);
         } else {
             // omegat = omegat Qc' + v(k+1) (Qd / omega(k+1))'; the residual is omegat * taot
             const Blk<T> qct = ctr(Qc[t3]), qdw = ctr(mul(Qd[t3], inv_diag(omega[t3p])));
             omegat = ops.comb({{&omegat, &qct}, {&v[t3p], &qdw}});
-            Qres = ops.max_colnorm_of(omegat, taot);
+            qc = ops.colnorms_of(omegat, taot);
         }
 
-        res.resv.push_back(Qres);
-        res.iter = k;
+        double qmax = 0;
 
-        if (std::isnan(Qres)) {
-            // report the last good state
-            res.relres = std::fabs(Qres1) / std::max(std::fabs(Qres0), 1e-300);
+        for (std::size_t g = 0; g < ng; ++g) {
+            if (live[g]) {
+                const double q = gmax(qc, g);
+                qmax = std::isnan(q) || std::isnan(qmax) ? NAN : std::max(qmax, q);
+            }
+        }
 
-            if (Qres1 >= 0 && Qres1 < qtol * Qres0) {
-                res.flag = 0;
+        res.resv.push_back(qmax);
+        bool retired = false, left = false;
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            if (!live[g]) {
+                continue;
             }
 
+            const double Qres = gmax(qc, g);
+            giter[g] = k;
+
+            if (std::isnan(Qres)) {
+                if (ng > 1) {
+                    // a NaN in one group reaches the others through the block products:
+                    // the caller solves these columns again, one group at a time
+                    res.flag = -1;
+                    return res;
+                }
+
+                // report the last good state
+                grel[g] = std::fabs(gq1[g]) / std::max(std::fabs(gq0[g]), 1e-300);
+
+                if (gq1[g] >= 0 && gq1[g] < qtol * gq0[g]) {
+                    gflag[g] = 0;
+                }
+
+                live[g] = 0;
+                continue;
+            }
+
+            grel[g] = std::fabs(Qres) / std::max(std::fabs(gq0[g]), 1e-300);
+            const double big = std::max(std::fabs(Qres), std::fabs(gq1[g]));
+
+            // (one rounding unit of T)
+            typedef typename real_of<T>::type R;
+            const R bigr = static_cast<R>(big);
+
+            if (k > 1 && std::fabs(Qres - gq1[g]) < static_cast<double>(std::nextafter(bigr, static_cast<R>(INFINITY)) - bigr)) {
+                gflag[g] = 3;       // stagnated
+                live[g] = 0;
+                retired = true;
+                continue;
+            }
+
+            gq1[g] = Qres;
+
+            if (Qres < 1e-14 || grel[g] <= qtol) {
+                gflag[g] = 0;
+                live[g] = 0;
+                retired = true;
+                continue;
+            }
+
+            left = true;
+        }
+
+        if (!left) {
             break;
         }
 
-        res.relres = std::fabs(Qres) / std::max(std::fabs(Qres0), 1e-300);
-        const double big = std::max(std::fabs(Qres), std::fabs(Qres1));
-
-        if (k > 1 && std::fabs(Qres - Qres1) < std::nextafter(big, INFINITY) - big) {
-            res.flag = 3;           // stagnated
-            break;
-        }
-
-        Qres1 = Qres;
-
-        if (Qres < 1e-14 || res.relres <= qtol) {
-            res.flag = 0;
-            break;
+        if (retired) {
+            retire();
         }
     }
+
+    summarize();
 
     if ((res.flag == 1 || res.flag == 3) && talk) {
         std::fprintf(stderr, "blqmr failed to converge within %d iterations,\nthe final %sresidual was %e\n", res.iter,
@@ -1346,19 +1708,30 @@ Result<T> solve(Ops& ops, const Blk<T>& Bh, const Blk<T>& x0h, bool x0_zero, dou
 
     // No deflation: a block that (nearly) lost rank can drive the quasi-residual down
     // while the true residual stays large; one extra product checks the final x (flag 4)
-    if (rankcheck && res.flag == 0 && res.iter > 0) {
-        const double nb = std::max(max_of(ops.colnorms(B)), 1e-300);
-        const double tr0 = max_of(ops.colnorms(ops.minus(B, ops.apply(x)))) / nb;
+    bool check = false;
 
-        if (tr0 > std::max(10 * std::sqrt(qtol), 1e-5)) {
-            res.flag = 4;
-            res.relres = tr0;
+    for (std::size_t g = 0; g < ng; ++g) {
+        check = check || (gflag[g] == 0 && giter[g] > 0);
+    }
 
-            if (talk) {
-                std::fprintf(stderr, "blqmr: the block lost rank at iteration %d; the true relative residual is %e\n",
-                             res.iter, tr0);
+    if (rankcheck && check) {
+        const std::vector<double> bn = ops.colnorms(B), rn = ops.colnorms(ops.minus(B, ops.apply(x)));
+
+        for (std::size_t g = 0; g < ng; ++g) {
+            const double tr0 = gmax(rn, g) / std::max(gmax(bn, g), 1e-300);
+
+            if (gflag[g] == 0 && giter[g] > 0 && tr0 > std::max(10 * std::sqrt(qtol), 1e-5)) {
+                gflag[g] = 4;
+                grel[g] = tr0;
+
+                if (talk) {
+                    std::fprintf(stderr, "blqmr: the block lost rank at iteration %d; the true relative residual is %e\n",
+                                 giter[g], tr0);
+                }
             }
         }
+
+        summarize();
     }
 
     if (res.flag == 0 && res.iter > 0 && talk) {
@@ -1637,7 +2010,7 @@ Preconditioner<T> make_preconditioner(const SparseMatrix<T, I>& A, PrecondType t
     }
 
     if (type == PrecondType::ilu0 || type == PrecondType::ic0) {
-        if (type == PrecondType::ilu0 && !std::is_same<T, double>::value) {
+        if (type == PrecondType::ilu0 && detail::is_cplx<T>::value) {
             return diag_precond();
         }
 
@@ -1694,8 +2067,10 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
     std::string body = "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
                        "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) + "\n"
                        "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
-                       "void blit_k(const ulong n, __global const T* X, __global const T* Y, __global T* P) {\n"
-                       "  __local T xs[CH * MM], ys[CH * MM];\n";
+                       "void blit_k(const ulong n, const ulong off, __global const T* X, __global const T* Y, __global T* P,\n"
+                       "            const ulong poff) {\n"
+                       "  __local T xs[CH * MM], ys[CH * MM];\n"
+                       "  X += off * n; Y += off * n; P += poff;\n";
 
     if (K == 1) {
         body += "  __local T sh[256];\n"
@@ -1758,6 +2133,22 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
     return gp;
 }
 
+/**
+ * @brief The second stage of the Gram product: S[e] = sum over the groups of P[q * parts + e],
+ * one work item per entry, added in group order (the same order as a host sum, so the
+ * result does not depend on where it is added); only the parts sums then leave the device
+ */
+inline std::string gram_reduce_src(std::size_t groups, std::size_t parts) {
+    return "__kernel void blit_k(__global const T* P, __global T* S, const ulong poff, const ulong soff) {\n"
+           "  const ulong e = get_global_id(0);\n"
+           "  P += poff; S += soff;\n"
+           "  if (e >= " + std::to_string(parts) + "UL) return;\n"
+           "  T s = ZERO;\n"
+           "  for (ulong q = 0; q < " + std::to_string(groups) + "UL; ++q) s += P[q * " + std::to_string(parts) + "UL + e];\n"
+           "  S[e] = s;\n"
+           "}\n";
+}
+
 } // namespace kern
 
 /**
@@ -1773,8 +2164,9 @@ struct GpuOpsBase {
     }
 
     Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
-                  bool talk) {
+                  bool talk, std::size_t gw = 0) {
         self().m = B.c;
+        self().gw = gw;
         self().launches = self().syncs = self().host_qr = 0;
         self().qnorm_of.reset();
         Result<T> r = solve<T>(self(), B, x0, x0_zero, tol, maxit, self().P.isprecond, quasires, rankcheck, talk);
@@ -1813,17 +2205,17 @@ struct GpuOpsBase {
         std::vector<double> o(self().m);
 
         for (std::size_t j = 0; j < self().m; ++j) {
-            o[j] = std::isnan(std::real(h(j, j))) ? NAN : std::sqrt(std::max(0.0, std::real(h(j, j))));
+            o[j] = std::isnan(std::real(h(j, j))) ? NAN : std::sqrt(std::max(0.0, static_cast<double>(std::real(h(j, j)))));
         }
 
         return o;
     }
 
-    /** @brief The largest column norm of x s, from the Hermitian Gram matrix of x */
-    double max_colnorm_of(const M& x, const Blk<T>& s) {
+    /** @brief The column norms of x s, from the Hermitian Gram matrix of x */
+    std::vector<double> colnorms_of(const M& x, const Blk<T>& s) {
         const Blk<T> h = self().gram(x, x, false);
         const Blk<T> hs = mul(h, s);
-        double best = 0;
+        std::vector<double> o(s.c);
 
         for (std::size_t j = 0; j < s.c; ++j) {
             T t(0);
@@ -1833,15 +2225,10 @@ struct GpuOpsBase {
             }
 
             const double v = std::real(t);
-
-            if (std::isnan(v)) {
-                return NAN;
-            }
-
-            best = std::max(best, std::sqrt(std::max(0.0, v)));
+            o[j] = std::isnan(v) ? NAN : std::sqrt(std::max(0.0, v));
         }
 
-        return best;
+        return o;
     }
 
     /**
@@ -1865,10 +2252,10 @@ struct GpuOpsBase {
 
             const T rk = std::sqrt(s);
             R(k, k) = rk;
-            dead[k] = !(std::abs(rk) > 1e-14);
+            dead[k] = !(std::abs(rk) > tiny_of<T>());
 
             // (a column that is zero to begin with is the only vanishing one trusted here)
-            if (std::isnan(std::abs(rk)) || (std::abs(G(k, k)) > 1e-28 && std::abs(s) < 1e-8 * std::abs(G(k, k)))) {
+            if (std::isnan(std::abs(rk)) || (std::abs(G(k, k)) > 1e-28 && std::abs(s) < chol_loss_of<T>() * std::abs(G(k, k)))) {
                 ok = false;
             }
 
@@ -1917,7 +2304,7 @@ struct GpuOpsBase {
         std::vector<bool> d1, d2;
         auto on_host = [&]() {
             Blk<T> qh;
-            detail::qqr(self().download(a), qh, r);
+            detail::qqr_groups(self().download(a), qh, r, self().gw);
             q = self().upload(qh);
             ++self().host_qr;
         };
@@ -1929,7 +2316,7 @@ struct GpuOpsBase {
         }
 
         const M q1 = comb({{&a, &W1}});
-        const bool both = D::herm_in_gram(self().m);
+        const bool both = D::herm_in_gram(self().gw && self().gw < self().m ? self().gw : self().m);
         Blk<T> H;
         G = self().gram(q1, q1, true, both ? &H : nullptr);
 
@@ -1945,7 +2332,7 @@ struct GpuOpsBase {
             }
         }
 
-        if (!(dev < 1e-6) || !quasi_chol(G, self().m, R2, W2, d2)) {
+        if (!(dev < 100 * chol_loss_of<T>()) || !quasi_chol(G, self().m, R2, W2, d2)) {
             on_host();
             return;
         }
@@ -1978,7 +2365,7 @@ struct GpuOpsBase {
                     t += conj_of(W2(i, k)) * hw(i, k);
                 }
 
-                self().qnorm[k] = std::sqrt(std::max(0.0, std::real(t)));
+                self().qnorm[k] = std::sqrt(std::max(0.0, static_cast<double>(std::real(t))));
             }
 
             self().qnorm_of = q.buf;
@@ -2011,7 +2398,7 @@ template<class T>
 struct DeviceSolver {
     virtual ~DeviceSolver() {}
     virtual Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
-                          bool talk) = 0;
+                          bool talk, std::size_t gw) = 0;
     virtual std::size_t max_cols() const = 0;
 };
 
@@ -2020,8 +2407,8 @@ struct DeviceSolverOf : DeviceSolver<T> {
     Ops ops;
     DeviceSolverOf(const Operator<T>& op, const PrecondSetup<T>& P, int device) : ops(op, P, device) {}
     Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
-                  bool talk) override {
-        return ops.run(B, x0, x0_zero, tol, maxit, quasires, rankcheck, talk);
+                  bool talk, std::size_t gw) override {
+        return ops.run(B, x0, x0_zero, tol, maxit, quasires, rankcheck, talk, gw);
     }
     std::size_t max_cols() const override {
         return Ops::max_cols;
@@ -2078,9 +2465,13 @@ namespace blit {
 
 namespace detail {
 
-/** @brief The driver shared by the sparse and dense entry points: batches, device or host */
+/**
+ * @brief Solve in batches with a prepared preconditioner, on dev (made for op and P) or on the
+ * host when dev is null; dev is dropped on a device error
+ */
 template<class T>
-Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Options<T>& opt, const T* x0) {
+Result<T> drive_core(const Operator<T>& op, const PrecondSetup<T>& P, std::unique_ptr<DeviceSolver<T>>& dev, const T* B,
+                     std::size_t nrhs, const Options<T>& opt, const T* x0) {
     const std::size_t n = op.n;
     Result<T> out;
     out.flag = 0;
@@ -2096,27 +2487,24 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
         throw std::invalid_argument("blit::blqmr: B is null");
     }
 
-    const PrecondSetup<T> P = setup_precond(opt.precond, n);
     const int maxit = opt.maxit < 0 ? static_cast<int>(std::min<std::size_t>(n, 20)) : opt.maxit;
     std::size_t bs = opt.blocksize ? opt.blocksize : nrhs;
-    bool device = opt.gpu;
-
-    std::unique_ptr<DeviceSolver<T>> dev;
-
-    if (device) {
-        dev = make_device(op, P, opt);
-        device = dev != nullptr;
-    }
+    bool device = dev != nullptr;
 
     if (device && bs > dev->max_cols()) {
         bs = dev->max_cols();       // the widest block of one device solve (64 with OpenCL)
     }
 
+    // on a device, the batches run side by side as column groups of one solve (up to the
+    // widest device block at a time), sharing each product with A
+    const bool together = device && opt.together && bs < nrhs;
+    const std::size_t step = together ? std::max(bs, (dev->max_cols() / bs) * bs) : bs;
     out.device = device;
-    const bool whole = bs >= nrhs;
+    const bool whole = step >= nrhs;
 
-    for (std::size_t c0 = 0; c0 < nrhs; c0 += bs) {
-        const std::size_t c1 = std::min(nrhs, c0 + bs), m = c1 - c0;
+    // solve columns c0 .. c1 - 1 in groups of gw (0: one block); false on a breakdown of grouped columns
+    auto run = [&](std::size_t c0, std::size_t c1, std::size_t gw) {
+        const std::size_t m = c1 - c0;
         Blk<T> Bb(n, m), x0b(n, m);
         std::copy(B + c0 * n, B + c1 * n, Bb.a.begin());
         bool x0_zero = true;
@@ -2141,17 +2529,26 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
 
         if (device) {
             try {
-                r = dev->run(Bb, x0b, x0_zero, opt.tol, maxit, !opt.residual, opt.rankcheck, talk);
+                r = dev->run(Bb, x0b, x0_zero, opt.tol, maxit, !opt.residual, opt.rankcheck, talk, gw);
                 done = true;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "blit::blqmr warning: GPU error (%s); solving on the host\n", e.what());
                 device = false;
                 out.device = false;
+                dev.reset();
             }
         }
 
         if (!done) {
+            if (gw && gw < m) {
+                return false;       // on the host, one batch after another
+            }
+
             r = host_solve(op, P, Bb, x0b, x0_zero, opt.tol, maxit, !opt.residual, opt.rankcheck, talk);
+        }
+
+        if (r.flag < 0) {
+            return false;
         }
 
         std::copy(r.x.begin(), r.x.end(), out.x.begin() + c0 * n);
@@ -2165,9 +2562,324 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
         if (whole) {
             out.resv = r.resv;
         }
+
+        return true;
+    };
+
+    for (std::size_t c0 = 0; c0 < nrhs; c0 += step) {
+        const std::size_t c1 = std::min(nrhs, c0 + step);
+
+        if (!run(c0, c1, together ? bs : 0)) {
+            // a breakdown in one group (or no device any more): these batches one at a time
+            for (std::size_t b0 = c0; b0 < c1; b0 += bs) {
+                run(b0, std::min(c1, b0 + bs), 0);
+            }
+        }
     }
 
     return out;
+}
+
+/** @brief A single-precision copy of a compressed-row matrix */
+template<class S, class T>
+CsrMatrix<S> csr_single(const CsrMatrix<T>& A) {
+    CsrMatrix<S> c;
+    c.n = A.n;
+    c.ptr = A.ptr;
+    c.idx = A.idx;
+    c.val.assign(A.val.begin(), A.val.end());
+    return c;
+}
+
+/** @brief A single-precision copy of a preconditioner (a callback runs in T on converted blocks) */
+template<class S, class T>
+Preconditioner<S> precond_single(const Preconditioner<T>& p) {
+    Preconditioner<S> q;
+    q.kind = static_cast<typename Preconditioner<S>::Kind>(p.kind);
+    q.d1.assign(p.d1.begin(), p.d1.end());
+    q.d2.assign(p.d2.begin(), p.d2.end());
+
+    if (p.M1.n) {
+        q.M1 = csr_single<S>(p.M1);
+    }
+
+    if (p.M2.n) {
+        q.M2 = csr_single<S>(p.M2);
+    }
+
+    if (p.kind == Preconditioner<T>::callback) {
+        const auto f = p.apply;
+        q.apply = [f](const S * X, S * Y, std::size_t n, std::size_t m) {
+            std::vector<T> x(X, X + n * m), y(n * m);
+            f(x.data(), y.data(), n, m);
+            std::copy(y.begin(), y.end(), Y);
+        };
+    }
+
+    return q;
+}
+
+/**
+ * @brief Options::mixed: single-precision block QMR solves of the residual equation
+ * A d = B - A x, with x and the residual in T (iterative refinement)
+ */
+template<class T>
+Result<T> drive_mixed(const Operator<T>& op, const T* B, std::size_t nrhs, const Options<T>& opt, const T* x0) {
+    typedef typename single_of<T>::type S;
+    const std::size_t n = op.n;
+    Result<T> out;
+    out.x.assign(n * nrhs, T(0));
+    out.flag = 0;
+    out.relres = 0;
+
+    // the single-precision system and preconditioner (kept for every step, with its device)
+    CsrMatrix<S> spf;
+    std::vector<S> denf;
+    Operator<S> opf;
+    opf.n = n;
+
+    if (op.sp) {
+        spf = csr_single<S>(*op.sp);
+        opf.sp = &spf;
+    } else {
+        denf.assign(op.dense, op.dense + n * n);
+        opf.dense = denf.data();
+    }
+
+    Options<S> fo;
+    const double inner = opt.mixed_tol > 0 ? opt.mixed_tol : std::max(opt.tol, 1e-4);
+    fo.maxit = opt.maxit;
+    fo.precond = precond_single<S>(opt.precond);
+    fo.residual = opt.residual;
+    fo.verbose = false;
+    fo.blocksize = opt.blocksize;
+    fo.together = opt.together;
+    fo.rankcheck = false;       // the refinement checks the true residual
+    fo.gpu = opt.gpu;
+    fo.gpuapi = opt.gpuapi;
+    fo.device = opt.device;
+    const PrecondSetup<S> Pf = setup_precond(fo.precond, n);
+    std::unique_ptr<DeviceSolver<S>> dev;
+
+    if (fo.gpu) {
+        dev = make_device(opf, Pf, fo);
+    }
+
+    out.device = dev != nullptr;
+
+    if (x0) {
+        std::copy(x0, x0 + n * nrhs, out.x.begin());
+    }
+
+    auto colnorm = [n](const T* v) {
+        double t = 0;
+
+        for (std::size_t i = 0; i < n; ++i) {
+            t += mag2(v[i]);
+        }
+
+        return std::sqrt(t);
+    };
+    std::vector<double> bn(nrhs), rel(nrhs), last(nrhs, INFINITY);
+    std::vector<int> cflag(nrhs, 1);
+    std::vector<T> r(n * nrhs);
+
+    for (std::size_t j = 0; j < nrhs; ++j) {
+        bn[j] = colnorm(B + j * n);
+    }
+
+    for (int step = 0;; ++step) {
+        // r = B - A x in T
+        if (step == 0 && !x0) {
+            std::copy(B, B + n * nrhs, r.begin());
+        } else {
+            op.apply(out.x.data(), r.data(), nrhs);
+
+            for (std::size_t i = 0; i < n * nrhs; ++i) {
+                r[i] = B[i] - r[i];
+            }
+        }
+
+        std::vector<std::size_t> act;
+
+        for (std::size_t j = 0; j < nrhs; ++j) {
+            if (cflag[j] != 1) {
+                continue;
+            }
+
+            const double rn = colnorm(&r[j * n]);
+            rel[j] = bn[j] > 0 ? rn / bn[j] : 0;
+
+            if (!(rel[j] > opt.tol)) {
+                cflag[j] = std::isnan(rel[j]) ? 2 : 0;
+            } else if (step >= opt.mixed_steps) {
+                cflag[j] = 1;
+            } else if (rel[j] > 0.5 * last[j]) {
+                cflag[j] = 3;   // stagnated: a step gained less than a factor of 2
+            } else {
+                act.push_back(j);
+            }
+
+            last[j] = rel[j];
+        }
+
+        if (act.empty() || step >= opt.mixed_steps) {
+            break;
+        }
+
+        // this step's tolerance: no tighter than the most demanding column needs (half of
+        // tol / its residual), and no tighter than inner
+        double need = 0.5;
+
+        for (std::size_t j : act) {
+            need = std::min(need, 0.5 * opt.tol / rel[j]);
+        }
+
+        fo.tol = std::max(inner, need);
+
+        // the active residuals, each scaled to unit norm, in single precision
+        std::vector<S> rs(n * act.size());
+
+        for (std::size_t k = 0; k < act.size(); ++k) {
+            const T* rc = &r[act[k] * n];
+            const double sc = 1 / (rel[act[k]] * bn[act[k]]);
+
+            for (std::size_t i = 0; i < n; ++i) {
+                rs[k * n + i] = static_cast<S>(rc[i] * static_cast<typename real_of<T>::type>(sc));
+            }
+        }
+
+        const Result<S> d = drive_core(opf, Pf, dev, rs.data(), act.size(), fo, static_cast<const S*>(nullptr));
+
+        if (!dev) {
+            out.device = false;
+        }
+
+        ++out.refine;
+        out.iter += d.iter;
+        out.launches += d.launches;
+        out.syncs += d.syncs;
+        out.host_qr += d.host_qr;
+
+        if (d.flag == 2) {
+            out.flag = 2;
+            out.relres = 1;
+            return out;
+        }
+
+        for (std::size_t k = 0; k < act.size(); ++k) {
+            const typename real_of<T>::type sc = static_cast<typename real_of<T>::type>(rel[act[k]] * bn[act[k]]);
+            T* xc = &out.x[act[k] * n];
+            const S* dc = &d.x[k * n];
+
+            for (std::size_t i = 0; i < n; ++i) {
+                xc[i] += T(dc[i]) * sc;
+            }
+        }
+    }
+
+    // columns where single precision stalled (a breakdown, or a residual below its reach):
+    // finish them in T from the current x
+    std::vector<std::size_t> rest;
+    double worst = 0;
+
+    for (std::size_t j = 0; j < nrhs; ++j) {
+        if (cflag[j] == 3 || cflag[j] == 1) {
+            rest.push_back(j);
+            worst = std::max(worst, rel[j]);
+        }
+    }
+
+    if (!rest.empty() && worst > 0) {
+        // the correction equation A d = r / |r| in T (r is the residual of the current x), as
+        // the single-precision steps solve it: its tolerance is relative to that residual
+        dev.reset();
+        std::vector<T> rr(n * rest.size()), ax(n * rest.size());
+
+        for (std::size_t k = 0; k < rest.size(); ++k) {
+            const typename real_of<T>::type sc = static_cast<typename real_of<T>::type>(1 / (rel[rest[k]] * bn[rest[k]]));
+
+            for (std::size_t i = 0; i < n; ++i) {
+                rr[k * n + i] = r[rest[k] * n + i] * sc;
+            }
+        }
+
+        Options<T> o2 = opt;
+        o2.mixed = false;
+        o2.verbose = false;
+        o2.tol = std::min(0.5, 0.5 * opt.tol / worst);  // with a margin for the recurrence residual drifting
+        o2.residual = true;                              // (early on, the quasi-residual overstates the progress)
+        const PrecondSetup<T> P = setup_precond(o2.precond, n);
+        std::unique_ptr<DeviceSolver<T>> dd;
+
+        if (o2.gpu) {
+            dd = make_device(op, P, o2);
+        }
+
+        const Result<T> d = drive_core(op, P, dd, rr.data(), rest.size(), o2, static_cast<const T*>(nullptr));
+        out.iter += d.iter;
+        out.launches += d.launches;
+        out.syncs += d.syncs;
+        out.host_qr += d.host_qr;
+        out.fallback = static_cast<int>(rest.size());
+
+        for (std::size_t k = 0; k < rest.size(); ++k) {
+            const typename real_of<T>::type sc = static_cast<typename real_of<T>::type>(rel[rest[k]] * bn[rest[k]]);
+
+            for (std::size_t i = 0; i < n; ++i) {
+                out.x[rest[k] * n + i] += d.x[k * n + i] * sc;
+                rr[k * n + i] = out.x[rest[k] * n + i];
+            }
+        }
+
+        op.apply(rr.data(), ax.data(), rest.size());
+
+        for (std::size_t k = 0; k < rest.size(); ++k) {
+            const std::size_t j = rest[k];
+            double t = 0;
+
+            for (std::size_t i = 0; i < n; ++i) {
+                t += mag2(B[j * n + i] - ax[k * n + i]);
+            }
+
+            rel[j] = bn[j] > 0 ? std::sqrt(t) / bn[j] : 0;
+            cflag[j] = rel[j] <= opt.tol ? 0 : std::max(1, d.flag);
+        }
+    }
+
+    for (std::size_t j = 0; j < nrhs; ++j) {
+        out.flag = std::max(out.flag, cflag[j]);
+        out.relres = std::max(out.relres, rel[j]);
+    }
+
+    if (opt.verbose) {
+        std::fprintf(stderr, "blqmr (mixed) %s after %d single-precision solves (%d iterations, %d columns finished in double), "
+                     "true relative residual %e\n", out.flag == 0 ? "converged" : "stopped", out.refine, out.iter, out.fallback,
+                     out.relres);
+    }
+
+    return out;
+}
+
+/** @brief The driver shared by the sparse and dense entry points: batches, device or host */
+template<class T>
+Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Options<T>& opt, const T* x0) {
+    if (opt.mixed && sizeof(typename real_of<T>::type) == 8 && op.n && nrhs) {
+        if (!B) {
+            throw std::invalid_argument("blit::blqmr: B is null");
+        }
+
+        return drive_mixed(op, B, nrhs, opt, x0);
+    }
+
+    const PrecondSetup<T> P = setup_precond(opt.precond, op.n);
+    std::unique_ptr<DeviceSolver<T>> dev;
+
+    if (opt.gpu && op.n && nrhs) {
+        dev = make_device(op, P, opt);
+    }
+
+    return drive_core(op, P, dev, B, nrhs, opt, x0);
 }
 
 } // namespace detail
@@ -2186,14 +2898,14 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
  * @param x0    an initial guess (n x nrhs) or nullptr for zeros
  * @return      x, flag, relres, iter and the residual history (see Result)
  *
- * T is double or std::complex<double>. Throws std::invalid_argument on malformed input;
+ * T is double, float or their std::complex. Throws std::invalid_argument on malformed input;
  * a device problem falls back to the host with a warning on stderr.
  */
 template<class T, class I>
 Result<T> blqmr(const SparseMatrix<T, I>& A, const T* B, std::size_t nrhs, const Options<T>& opt = Options<T>(),
                 const T* x0 = nullptr) {
-    static_assert(std::is_same<T, double>::value || std::is_same<T, std::complex<double>>::value,
-                  "blit::blqmr supports double and std::complex<double>");
+    static_assert(std::is_floating_point<typename detail::real_of<T>::type>::value,
+                  "blit::blqmr supports double, float and their std::complex");
     const CsrMatrix<T> a = to_csr(A);
     detail::Operator<T> op;
     op.n = a.n;

@@ -13,14 +13,16 @@
  *          the OpenCL backend (GpuOpsBase); the n x m blocks stay on the device:
  *          - A * X: cusparseSpMM on compressed rows (32-bit indices when they fit), or
  *            cublas gemm for a dense A;
- *          - combinations X1 S1 + X2 S2 + X3 S3 and the Gram matrices X.' Y, X' X: cublas
- *            gemm; the m x m matrices travel through a pinned staging ring, so an upload
- *            does not wait for the work queued before it;
+ *          - combinations X1 S1 + X2 S2 + X3 S3: cublas gemm per term (with independent
+ *            column groups, a strided batched gemm over the groups' diagonal blocks); the
+ *            m x m matrices travel through a pinned staging ring, so an upload does not wait
+ *            for the work queued before it;
  *          - preconditioners: a diagonal by cublas dgmm, triangular factors by cusparseSpSM;
  *            a callback on the host.
- *          - the Gram products by the backends' shared reduction kernel (kern::gram_plan),
- *            compiled at run time with NVRTC (also link -lnvrtc -lcuda): cublas gemm is
- *            slow for these m x m results over very long columns.
+ *          - the Gram products X.' Y, X' X by the backends' shared reduction kernel
+ *            (kern::gram_plan) and a second kernel that adds its partial sums, compiled at
+ *            run time with NVRTC (also link -lnvrtc -lcuda); cublas gemm for wide blocks
+ *            over very long columns. Column groups get their diagonal blocks only.
  *          Select it with Options::gpu = true and Options::gpuapi = 2 (or 0 when OpenCL is
  *          not compiled in; with both, 0 prefers CUDA).
  */
@@ -75,9 +77,9 @@ inline void check(nvrtcResult e, const char* what) {
 
 /**
  * @brief The CUDA spelling of the OpenCL C the shared kernels are written in (kern::), and
- * T, MUL, CONJ, DIV, ZERO for double or complex double (double2)
+ * T, MUL, CONJ, DIV, ZERO for double, float or their complex (double2, float2)
  */
-inline std::string prelude(bool cplx) {
+inline std::string prelude(bool cplx, bool single = false) {
     std::string s = "typedef unsigned long long ulong;\ntypedef unsigned int uint;\n"
                     "#define __kernel extern \"C\" __global__\n#define __global\n#define __local __shared__\n"
                     "#define get_local_id(d) threadIdx.x\n#define get_group_id(d) ((ulong)blockIdx.x)\n"
@@ -85,25 +87,26 @@ inline std::string prelude(bool cplx) {
                     "#define get_global_id(d) ((ulong)blockIdx.x * blockDim.x + threadIdx.x)\n"
                     "#define get_global_size(d) ((ulong)gridDim.x * blockDim.x)\n"
                     "#define barrier(f) __syncthreads()\n";
+    s += single ? "typedef float REAL;\n#define MK2 make_float2\n" : "typedef double REAL;\n#define MK2 make_double2\n";
 
     if (cplx) {
-        s += "typedef double2 T;\n"
-             "__device__ inline T operator+(T a, T b) { return make_double2(a.x + b.x, a.y + b.y); }\n"
-             "__device__ inline T operator-(T a, T b) { return make_double2(a.x - b.x, a.y - b.y); }\n"
+        s += single ? "typedef float2 T;\n" : "typedef double2 T;\n";
+        s += "__device__ inline T operator+(T a, T b) { return MK2(a.x + b.x, a.y + b.y); }\n"
+             "__device__ inline T operator-(T a, T b) { return MK2(a.x - b.x, a.y - b.y); }\n"
              "__device__ inline T& operator+=(T& a, T b) { a.x += b.x; a.y += b.y; return a; }\n"
              "__device__ inline T& operator-=(T& a, T b) { a.x -= b.x; a.y -= b.y; return a; }\n"
-             "__device__ inline T MUL(T a, T b) { return make_double2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }\n"
-             "__device__ inline T CONJ(T a) { return make_double2(a.x, -a.y); }\n"
+             "__device__ inline T MUL(T a, T b) { return MK2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }\n"
+             "__device__ inline T CONJ(T a) { return MK2(a.x, -a.y); }\n"
              "__device__ inline T DIV(T a, T b) {\n"
-             "  if (fabs(b.x) >= fabs(b.y)) { const double r = b.y / b.x, d = b.x + b.y * r;\n"
-             "    return make_double2((a.x + a.y * r) / d, (a.y - a.x * r) / d); }\n"
-             "  const double r = b.x / b.y, d = b.x * r + b.y;\n"
-             "  return make_double2((a.x * r + a.y) / d, (a.y * r - a.x) / d);\n"
+             "  if (fabs(b.x) >= fabs(b.y)) { const REAL r = b.y / b.x, d = b.x + b.y * r;\n"
+             "    return MK2((a.x + a.y * r) / d, (a.y - a.x * r) / d); }\n"
+             "  const REAL r = b.x / b.y, d = b.x * r + b.y;\n"
+             "  return MK2((a.x * r + a.y) / d, (a.y * r - a.x) / d);\n"
              "}\n"
-             "#define ZERO make_double2(0.0, 0.0)\n";
+             "#define ZERO MK2(0, 0)\n";
     } else {
-        s += "typedef double T;\n#define MUL(a, b) ((a) * (b))\n#define CONJ(a) (a)\n#define DIV(a, b) ((a) / (b))\n"
-             "#define ZERO 0.0\n";
+        s += "typedef REAL T;\n#define MUL(a, b) ((a) * (b))\n#define CONJ(a) (a)\n#define DIV(a, b) ((a) / (b))\n"
+             "#define ZERO ((T)0)\n";
     }
 
     return s;
@@ -391,7 +394,7 @@ class Context {
     std::vector<CUmodule> modules_;
 };
 
-/** @brief The CUDA library types of double and complex<double> */
+/** @brief The CUDA library types of double, float and their complex */
 template<class T> struct Types;
 
 template<> struct Types<double> {
@@ -404,6 +407,42 @@ template<> struct Types<double> {
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const double* A, const double* x, double* C) {
         return cublasDdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
     }
+    static cublasStatus_t gemm_batched(cublasHandle_t h, int m, int n, int k, const double* a, const double* A, int lda, long long sa,
+                                       const double* B, int ldb, long long sb, const double* b, double* C, int ldc, long long sc, int count) {
+        return cublasDgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, a, A, lda, sa, B, ldb, sb, b, C, ldc, sc, count);
+    }
+};
+
+template<> struct Types<float> {
+    typedef float dev;
+    static constexpr cudaDataType data = CUDA_R_32F;
+    static cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const float* a,
+                               const float* A, int lda, const float* B, int ldb, const float* b, float* C, int ldc) {
+        return cublasSgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
+    }
+    static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const float* A, const float* x, float* C) {
+        return cublasSdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
+    }
+    static cublasStatus_t gemm_batched(cublasHandle_t h, int m, int n, int k, const float* a, const float* A, int lda, long long sa,
+                                       const float* B, int ldb, long long sb, const float* b, float* C, int ldc, long long sc, int count) {
+        return cublasSgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, a, A, lda, sa, B, ldb, sb, b, C, ldc, sc, count);
+    }
+};
+
+template<> struct Types<std::complex<float>> {
+    typedef cuComplex dev;
+    static constexpr cudaDataType data = CUDA_C_32F;
+    static cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const dev* a,
+                               const dev* A, int lda, const dev* B, int ldb, const dev* b, dev* C, int ldc) {
+        return cublasCgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
+    }
+    static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const dev* A, const dev* x, dev* C) {
+        return cublasCdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
+    }
+    static cublasStatus_t gemm_batched(cublasHandle_t h, int m, int n, int k, const dev* a, const dev* A, int lda, long long sa,
+                                       const dev* B, int ldb, long long sb, const dev* b, dev* C, int ldc, long long sc, int count) {
+        return cublasCgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, a, A, lda, sa, B, ldb, sb, b, C, ldc, sc, count);
+    }
 };
 
 template<> struct Types<std::complex<double>> {
@@ -415,6 +454,10 @@ template<> struct Types<std::complex<double>> {
     }
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const dev* A, const dev* x, dev* C) {
         return cublasZdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
+    }
+    static cublasStatus_t gemm_batched(cublasHandle_t h, int m, int n, int k, const dev* a, const dev* A, int lda, long long sa,
+                                       const dev* B, int ldb, long long sb, const dev* b, dev* C, int ldc, long long sc, int count) {
+        return cublasZgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, a, A, lda, sa, B, ldb, sb, b, C, ldc, sc, count);
     }
 };
 
@@ -438,7 +481,8 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
     typedef typename cuda::Types<T>::dev D;
     static constexpr std::size_t max_cols = 256;   ///< the widest block of one device solve (the staging slots)
     static constexpr cudaDataType dtype = cuda::Types<T>::data;
-    static constexpr bool cplx = !std::is_same<T, double>::value;
+    static constexpr bool cplx = is_cplx<T>::value;
+    static constexpr bool single = sizeof(typename real_of<T>::type) == 4;
 
     /** @brief gram() may always form the Hermitian Gram matrix too (in the kernel or a second gemm) */
     static bool herm_in_gram(std::size_t) {
@@ -479,13 +523,15 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
     cuda::Context& ctx;
     const PrecondSetup<T>& P;
     std::size_t n = 0, m = 0;
+    std::size_t gw = 0;                     // the width of independent column groups (0: one group)
     bool dense = false;
     Csr csr;
     cuda::BufPtr Ad;
     Factor f1, f2;
     cuda::BufPtr spmm_work;
     std::size_t spmm_bytes = 0, spmm_m = 0;
-    cuda::BufPtr gbuf;                      // device result of the Gram products (2 m x m)
+    cuda::BufPtr gbuf;                      // the Gram products' sums, one block per column group
+    cuda::BufPtr rbuf;                      // the Gram kernel's partial sums (one column group at a time)
     int launches = 0, syncs = 0, host_qr = 0;
     cuda::BufPtr qnorm_of;                  // the last quasi-QR's q, and its column norms
     std::vector<double> qnorm;
@@ -555,9 +601,9 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
     }
 
     Result<T> run(const Blk<T>& B, const Blk<T>& x0, bool x0_zero, double tol, int maxit, bool quasires, bool rankcheck,
-                  bool talk) {
+                  bool talk, std::size_t gw = 0) {
         ctx.use();
-        return Base::run(B, x0, x0_zero, tol, maxit, quasires, rankcheck, talk);
+        return Base::run(B, x0, x0_zero, tol, maxit, quasires, rankcheck, talk, gw);
     }
 
     std::size_t bytes() const {
@@ -682,9 +728,18 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         return y;
     }
 
-    /** @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t: one gemm per term */
+    /** @brief The width of the column groups (gw, or m when the block is not grouped) */
+    std::size_t group_width() const {
+        return gw && gw < m ? gw : m;
+    }
+
+    /**
+     * @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t: one gemm per
+     * term, or with column groups (block-diagonal s_t) a strided batched gemm over the
+     * groups of full width and one gemm for a narrower last group
+     */
     void comb_into(M& y, bool accumulate, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
-        const std::size_t K = terms.size(), mm = m * m;
+        const std::size_t K = terms.size(), mm = m * m, w = group_width(), full = m / w, rest = m - full * w;
         std::vector<T> S(K * mm);
         std::size_t t = 0;
 
@@ -695,101 +750,137 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
 
         const D* sd = static_cast<const D*>(ctx.stage(S.data(), S.size() * sizeof(T)));
         const T one(1), zero(0);
+        const int ni = static_cast<int>(n), mi = static_cast<int>(m);
         t = 0;
 
         for (const auto& term : terms) {
             const T& beta = (t == 0 && !accumulate) ? zero : one;
-            cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(n), static_cast<int>(m),
-                                             static_cast<int>(m), reinterpret_cast<const D*>(&one), ptr(*term.first),
-                                             static_cast<int>(n), sd + t * mm, static_cast<int>(m), reinterpret_cast<const D*>(&beta),
-                                             ptr(y), static_cast<int>(n)), "gemm");
-            ++launches;
+            const D* s = sd + t * mm;
+            const D* ap = reinterpret_cast<const D*>(&one), *bp = reinterpret_cast<const D*>(&beta);
+
+            if (w == m) {
+                cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_N, CUBLAS_OP_N, ni, mi, mi, ap, ptr(*term.first), ni, s, mi, bp,
+                                                 ptr(y), ni), "gemm");
+                ++launches;
+            } else {
+                const int wi = static_cast<int>(w);
+
+                if (full) {
+                    cuda::check(cuda::Types<T>::gemm_batched(ctx.blas(), ni, wi, wi, ap, ptr(*term.first), ni, static_cast<long long>(w * n),
+                                                             s, mi, static_cast<long long>(w * m + w), bp, ptr(y), ni,
+                                                             static_cast<long long>(w * n), static_cast<int>(full)), "gemm batched");
+                    ++launches;
+                }
+
+                if (rest) {
+                    const std::size_t c0 = full * w;
+                    const int ri = static_cast<int>(rest);
+                    cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_N, CUBLAS_OP_N, ni, ri, ri, ap, ptr(*term.first) + c0 * n, ni,
+                                                     s + c0 * m + c0, mi, bp, ptr(y) + c0 * n, ni), "gemm");
+                    ++launches;
+                }
+            }
+
             ++t;
         }
     }
 
-    /** @brief gram() by cublas gemm (wide blocks) */
-    Blk<T> gram_blas(const M& x, const M& y, bool bil, Blk<T>* herm) {
-        const std::size_t mm = m * m;
+    /**
+     * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well. With column
+     * groups only the diagonal blocks are formed (the rest is zero). A group gets cublas gemm
+     * when it is wide and long (gemm is slow for small results over long columns), otherwise
+     * the shared reduction kernel, whose partial sums a second kernel adds in a fixed order;
+     * all groups' sums come back in one copy
+     */
+    Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
+        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = herm ? 2 : 1;
+        struct Part {
+            std::size_t c0, w, soff;
+        };
+        std::vector<Part> gs(ng);
+        std::size_t stotal = 0, ptotal = 0;
 
-        if (!gbuf || gbuf->bytes < 2 * mm * sizeof(T)) {
-            gbuf = std::make_shared<cuda::Buffer>(2 * mm * sizeof(T));
+        for (std::size_t g = 0; g < ng; ++g) {
+            gs[g].c0 = g * w;
+            gs[g].w = std::min(w, m - g * w);
+            gs[g].soff = stotal;
+            stotal += H * gs[g].w * gs[g].w;
+            const kern::GramPlan gp = kern::gram_plan(n, gs[g].w, sizeof(T), bil, herm != nullptr);
+            ptotal = std::max(ptotal, gp.groups * gp.parts);
+        }
+
+        if (!gbuf || gbuf->bytes < stotal * sizeof(T)) {
+            gbuf = std::make_shared<cuda::Buffer>(stotal * sizeof(T));
         }
 
         const T one(1), zero(0);
-        D* g = static_cast<D*>(gbuf->p);
-        const int mi = static_cast<int>(m), ni = static_cast<int>(n);
-        cuda::check(cuda::Types<T>::gemm(ctx.blas(), bil ? CUBLAS_OP_T : CUBLAS_OP_C, CUBLAS_OP_N, mi, mi, ni,
-                                         reinterpret_cast<const D*>(&one), ptr(x), ni, ptr(bil ? y : x), ni,
-                                         reinterpret_cast<const D*>(&zero), g, mi), "gemm");
-        ++launches;
+        const int ni = static_cast<int>(n);
 
-        if (herm) {
-            cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_C, CUBLAS_OP_N, mi, mi, ni, reinterpret_cast<const D*>(&one), ptr(x),
-                                             ni, ptr(x), ni, reinterpret_cast<const D*>(&zero), g + mm, mi), "gemm");
-            ++launches;
+        for (const Part& g : gs) {
+            const std::size_t ww = g.w * g.w;
+            D* out = static_cast<D*>(gbuf->p) + g.soff;
+            const D* xg = ptr(x) + g.c0 * n, *yg = ptr(bil ? y : x) + g.c0 * n;
+
+            if (H * ww > 256 && n * g.w >= 4000000) {
+                const int wi = static_cast<int>(g.w);
+                cuda::check(cuda::Types<T>::gemm(ctx.blas(), bil ? CUBLAS_OP_T : CUBLAS_OP_C, CUBLAS_OP_N, wi, wi, ni,
+                                                 reinterpret_cast<const D*>(&one), xg, ni, yg, ni, reinterpret_cast<const D*>(&zero), out, wi),
+                            "gemm");
+                ++launches;
+
+                if (herm) {
+                    cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_C, CUBLAS_OP_N, wi, wi, ni, reinterpret_cast<const D*>(&one), xg,
+                                                     ni, xg, ni, reinterpret_cast<const D*>(&zero), out + ww, wi), "gemm");
+                    ++launches;
+                }
+
+                continue;
+            }
+
+            const kern::GramPlan gp = kern::gram_plan(n, g.w, sizeof(T), bil, herm != nullptr);
+
+            if (!rbuf || rbuf->bytes < ptotal * sizeof(T)) {
+                rbuf = std::make_shared<cuda::Buffer>(ptotal * sizeof(T));
+            }
+
+            // the partial sums of this group go to rbuf (stream order: the previous group's
+            // reduction has read them before this kernel runs), the sums to gbuf
+            CUfunction k = ctx.kernel(cuda::prelude(cplx, single) + "#define MM " + std::to_string(g.w) + "\n" + gp.src);
+            unsigned long long nn = n, off = g.c0, zoff = 0, soff = g.soff;
+            void* xp = x.buf->p, *yp = (bil ? y : x).buf->p, *pp = rbuf->p, *sp = gbuf->p;
+            void* args[] = {&nn, &off, &xp, &yp, &pp, &zoff};
+            ctx.launch(k, gp.groups, args);
+            CUfunction kr = ctx.kernel(cuda::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
+            void* rargs[] = {&pp, &sp, &zoff, &soff};
+            ctx.launch(kr, (gp.parts + 255) / 256, rargs);
+            launches += 2;
         }
 
-        std::vector<T> h((herm ? 2 : 1) * mm);
-        cuda::check(cudaMemcpyAsync(h.data(), g, h.size() * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()), "cudaMemcpyAsync");
+        std::vector<T> ps(stotal);
+        cuda::check(cudaMemcpyAsync(ps.data(), gbuf->p, ps.size() * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()), "cudaMemcpyAsync");
         cuda::check(cudaStreamSynchronize(ctx.stream()), "cudaStreamSynchronize");
         ++syncs;
         Blk<T> r(m, m);
-        std::copy(h.begin(), h.begin() + mm, r.a.begin());
-
-        if (herm) {
-            *herm = Blk<T>(m, m);
-            std::copy(h.begin() + mm, h.end(), herm->a.begin());
-        }
-
-        return r;
-    }
-
-    /**
-     * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well: the shared
-     * reduction kernel for narrow blocks (cublas gemm is slow for m x m results over very
-     * long columns), cublas for wide ones; partial sums are added on the host in a fixed order
-     */
-    Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
-        const std::size_t mm = m * m;
-
-        if ((herm ? 2 : 1) * mm > 256 && n * m >= 4000000) {
-            return gram_blas(x, y, bil, herm);      // wide and long blocks: cublas gemm is faster
-        }
-
-        const kern::GramPlan gp = kern::gram_plan(n, m, sizeof(T), bil, herm != nullptr);
-
-        if (!gbuf || gbuf->bytes < gp.groups * gp.parts * sizeof(T)) {
-            gbuf = std::make_shared<cuda::Buffer>(gp.groups * gp.parts * sizeof(T));
-        }
-
-        CUfunction k = ctx.kernel(cuda::prelude(cplx) + "#define MM " + std::to_string(m) + "\n" + gp.src);
-        unsigned long long nn = n;
-        void* xp = x.buf->p, *yp = (bil ? y : x).buf->p, *pp = gbuf->p;
-        void* args[] = {&nn, &xp, &yp, &pp};
-        ctx.launch(k, gp.groups, args);
-        ++launches;
-        std::vector<T> ps(gp.groups * gp.parts);
-        cuda::check(cudaMemcpyAsync(ps.data(), pp, ps.size() * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()), "cudaMemcpyAsync");
-        cuda::check(cudaStreamSynchronize(ctx.stream()), "cudaStreamSynchronize");
-        ++syncs;
-        Blk<T> g(m, m);
 
         if (herm) {
             *herm = Blk<T>(m, m);
         }
 
-        for (std::size_t q = 0; q < gp.groups; ++q) {
-            for (std::size_t e = 0; e < mm; ++e) {
-                g.a[e] += ps[q * gp.parts + e];
+        for (const Part& g : gs) {
+            const std::size_t ww = g.w * g.w;
 
-                if (herm) {
-                    herm->a[e] += ps[q * gp.parts + mm + e];
+            for (std::size_t j = 0; j < g.w; ++j) {
+                for (std::size_t i = 0; i < g.w; ++i) {
+                    r(g.c0 + i, g.c0 + j) = ps[g.soff + i + j * g.w];
+
+                    if (herm) {
+                        (*herm)(g.c0 + i, g.c0 + j) = ps[g.soff + ww + i + j * g.w];
+                    }
                 }
             }
         }
 
-        return g;
+        return r;
     }
 };
 

@@ -101,6 +101,13 @@ static double now() {
 
 static bool g_device = false;
 
+/**
+ * @brief On the device, batches of bs side by side (column groups of one solve) against
+ * the same batches one after another; zero_group zeroes the second batch's right-hand sides
+ */
+template<class T>
+void together_case(const System<T>& s, std::size_t m, std::size_t bs, blit::Options<T> opt, const char* what, bool zero_group);
+
 /** @brief Solve on the host (and on the device when present); check residual and agreement */
 template<class T>
 void solve_case(const System<T>& s, std::size_t m, blit::Options<T> opt, const char* what, double rtol_true = -1,
@@ -144,6 +151,64 @@ void solve_case(const System<T>& s, std::size_t m, blit::Options<T> opt, const c
     }
 
     std::printf("\n");
+}
+
+/** @brief A copy of a system in another precision */
+template<class S, class T>
+System<S> convert(const System<T>& s) {
+    System<S> o;
+    o.name = s.name;
+    o.n = s.n;
+    o.colptr = s.colptr;
+    o.rowidx = s.rowidx;
+    o.val.assign(s.val.begin(), s.val.end());
+    return o;
+}
+
+/**
+ * @brief A single-precision system (S float or complex<float>) on the host and the device;
+ * the true residual is measured in double against the double system sd
+ */
+template<class S, class T>
+void single_case(const System<T>& sd, std::size_t m, blit::Options<S> opt, const char* what, double lim) {
+    const System<S> s = convert<S>(sd);
+    const std::vector<T> Bd = rhs<T>(s.n, m);
+    const std::vector<S> B(Bd.begin(), Bd.end());
+
+    for (int dev = 0; dev < (g_device ? 2 : 1); ++dev) {
+        opt.gpu = dev == 1;
+        const double t0 = now();
+        const blit::Result<S> r = blit::blqmr(view(s), B.data(), m, opt);
+        const double t = now() - t0;
+        const double rr = true_relres(sd, std::vector<T>(r.x.begin(), r.x.end()), Bd, m);
+        std::printf("  %-34s n=%6zu m=%zu %s: flag %d iter %4d relres %.2e true %.2e (%.3fs)\n", what, s.n, m,
+                    dev ? "device" : "host  ", r.flag, r.iter, r.relres, rr, t);
+        CHECK(r.flag == 0 || r.flag == 3, "%s: flag %d", what, r.flag);
+        CHECK(rr <= lim, "%s: true residual %.3e > %.1e", what, rr, lim);
+        CHECK(!dev || r.device, "%s: device not used", what);
+    }
+}
+
+/** @brief Options::mixed: single-precision solves refined to tol in the true residual */
+template<class T>
+void mixed_case(const System<T>& s, std::size_t m, blit::Options<T> opt, const char* what, bool fallback = false) {
+    const std::vector<T> B = rhs<T>(s.n, m);
+    opt.mixed = true;
+
+    for (int dev = 0; dev < (g_device ? 2 : 1); ++dev) {
+        opt.gpu = dev == 1;
+        const double t0 = now();
+        const blit::Result<T> r = blit::blqmr(view(s), B.data(), m, opt);
+        const double t = now() - t0;
+        const double rr = true_relres(s, r.x, B, m);
+        std::printf("  %-34s n=%6zu m=%zu %s: flag %d %d solves (%d in double), %4d iter relres %.2e true %.2e (%.3fs)\n", what,
+                    s.n, m, dev ? "device" : "host  ", r.flag, r.refine, r.fallback, r.iter, r.relres, rr, t);
+        CHECK(r.flag == 0, "%s: flag %d", what, r.flag);
+        CHECK(r.relres <= opt.tol && rr <= opt.tol * 1.0001, "%s: true residual %.3e > %.1e", what, rr, opt.tol);
+        CHECK(r.refine >= (fallback ? 1 : 2), "%s: %d single-precision solves", what, r.refine);
+        CHECK(!fallback || r.fallback > 0, "%s: %d columns finished in double", what, r.fallback);
+        CHECK(!dev || r.device, "%s: device not used", what);
+    }
 }
 
 /** @brief Write a system and B for octave (1-based triplets), run blqmr.m there, compare */
@@ -302,6 +367,27 @@ void fortran_check(const System<T>& s, std::size_t m, double tol, int maxit) {
     }
 }
 #endif
+
+template<class T>
+void together_case(const System<T>& s, std::size_t m, std::size_t bs, blit::Options<T> opt, const char* what, bool zero_group) {
+    std::vector<T> B = rhs<T>(s.n, m);
+
+    if (zero_group) {
+        std::fill(B.begin() + bs * s.n, B.begin() + 2 * bs * s.n, T(0));
+    }
+
+    opt.gpu = true;
+    opt.blocksize = bs;
+    opt.together = true;
+    const blit::Result<T> a = blit::blqmr(view(s), B.data(), m, opt);
+    opt.together = false;
+    const blit::Result<T> b = blit::blqmr(view(s), B.data(), m, opt);
+    const double ta = true_relres(s, a.x, B, m), dx = reldiff(a.x, b.x);
+    std::printf("  %s, m=%zu in groups of %zu: together flag %d iter %d true %.2e; one by one flag %d iter %d;"
+                " |xa-xb|/|xb| %.1e\n", what, m, bs, a.flag, a.iter, ta, b.flag, b.iter, dx);
+    CHECK(a.device && a.flag == 0 && b.flag == 0 && ta <= 100 * opt.tol && dx <= 100 * opt.tol &&
+          std::abs(a.iter - b.iter) <= 1 + b.iter / 20, "%s: batches together", what);
+}
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -625,6 +711,73 @@ int main(int argc, char** argv) {
                     " |xd-xh|/|xh| %.1e\n", r.flag, r.iter, tr, h.iter, dx);
         CHECK(r.device && r.flag == 0 && h.flag == 0 && tr <= 100 * od.tol && dx <= 10 * od.tol && std::abs(r.iter - h.iter) <= 1,
               "m=70 device batches");
+    }
+
+    if (g_device) {
+        std::printf("\n[6b] device batches side by side (column groups of one solve) vs one after another\n");
+        blit::Options<double> od;
+        od.tol = 1e-8;
+        od.maxit = 5000;
+        together_case(spd, 50, 8, od, "real SPD", false);
+        together_case(spd, 12, 4, od, "real SPD, a zero group", true);
+        blit::Options<cplx> oc;
+        oc.tol = 1e-8;
+        oc.maxit = 5000;
+        together_case(fem, 20, 6, oc, "complex FEM", false);
+        oc.residual = true;
+        together_case(fem, 9, 2, oc, "complex FEM, true residual", false);
+        oc.residual = false;
+        oc.precond = blit::make_preconditioner(view(fem), blit::PrecondType::diag);
+        together_case(fem, 10, 3, oc, "complex FEM, diag", false);
+        oc.precond = blit::make_preconditioner(view(fem), blit::PrecondType::ilu0);
+        together_case(fem, 10, 4, oc, "complex FEM, ILU(0)", false);
+    }
+
+    std::printf("\n[6c] single precision (float, complex<float>), and mixed: single-precision solves refined in double\n");
+    {
+        typedef std::complex<float> cf;
+        blit::Options<float> of;
+        of.tol = 1e-5;
+        of.maxit = 5000;
+        single_case(spd, 4, of, "real SPD, float", 1e-4);
+        of.blocksize = 2;
+        single_case(spd, 8, of, "real SPD, float, batches of 2", 1e-4);
+        of.blocksize = 0;
+        of.precond = blit::make_preconditioner(view(convert<float>(spd)), blit::PrecondType::ic0);
+        single_case(spd, 4, of, "real SPD, float, IC(0)", 1e-4);
+        blit::Options<cf> oc;
+        oc.tol = 1e-5;
+        oc.maxit = 5000;
+        // (complex symmetric: Lanczos vectors of unit quasi-norm x.' x reach |x| ~ 1e2, so the
+        // bilinear products cancel ~4 of float's 7 digits; only single columns of a
+        // well-conditioned system are reliable)
+        single_case(g27, 1, oc, "complex 27-point, complex<float>", 1e-4);
+        oc.precond = blit::make_preconditioner(view(convert<cf>(g27)), blit::PrecondType::diag);
+        single_case(g27, 1, oc, "complex 27-point, complex<float>, diag", 1e-4);
+
+        blit::Options<double> od;
+        od.tol = 1e-10;
+        od.maxit = 5000;
+        mixed_case(spd, 4, od, "real SPD, mixed");
+        od.blocksize = 3;
+        mixed_case(spd, 10, od, "real SPD, mixed, batches of 3");
+        od.blocksize = 0;
+        od.precond = blit::make_preconditioner(view(spd), blit::PrecondType::ic0);
+        mixed_case(spd, 4, od, "real SPD, mixed, IC(0)");
+        blit::Options<cplx> ox;
+        ox.tol = 1e-10;
+        ox.maxit = 5000;
+        mixed_case(fem, 1, ox, "complex FEM, mixed");
+        mixed_case(g27, 1, ox, "complex 27-point, mixed");
+        ox.precond = blit::make_preconditioner(view(fem), blit::PrecondType::ilu0);
+        mixed_case(fem, 1, ox, "complex FEM, mixed, ILU(0)");
+        // a float block solve that breaks down: those columns are finished in double
+        ox.precond = blit::Preconditioner<cplx>();
+        ox.tol = 1e-8;
+        mixed_case(fem, 4, ox, "complex FEM, mixed, double fallback", true);
+        od.precond = blit::Preconditioner<double>();
+        od.mixed_tol = 1e-3;
+        mixed_case(spd, 8, od, "real SPD, mixed, inner 1e-3");
     }
 
     if (use_octave && std::system("command -v octave > /dev/null 2>&1") == 0) {
