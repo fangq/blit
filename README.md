@@ -787,14 +787,22 @@ blit::Result<cd> res = blit::blqmr(A, B, nrhs, opt);   // B: n x nrhs, column-ma
 ### Building and testing
 
 ```bash
-g++ -std=c++17 -O2 -Iinclude myprog.cpp                        # CPU only
-g++ -std=c++17 -O2 -Iinclude -DBLIT_OPENCL myprog.cpp -ldl     # with the GPU backend
+g++ -std=c++17 -O3 -march=native -fopenmp -Iinclude myprog.cpp            # CPU only (OpenMP threads)
+g++ -std=c++17 -O2 -fopenmp -DBLIT_USE_BLAS -Iinclude myprog.cpp -lopenblas   # CPU block products through BLAS
+g++ -std=c++17 -O2 -fopenmp -Iinclude -DBLIT_OPENCL myprog.cpp -ldl         # with the GPU backend
 
 make -C cpp/test            # host tests, cross-checked with matlab/blqmr.m when octave is installed
 make -C cpp/test ocl        # the same tests on the OpenCL device
+make -C cpp/test blas       # the host tests with -DBLIT_USE_BLAS
 make -C cpp/test fortran    # cross-check with the Fortran solver (needs gfortran, UMFPACK, LAPACK)
 make -C cpp/test bench      # timing: host (1 thread, all threads) vs the device
 ```
+
+The host solver needs no library: its n x m block products are blocked, OpenMP-parallel loops
+(compile with `-O3 -march=native`, or `-O2 -fopenmp`, to vectorize them). With `-DBLIT_USE_BLAS` they
+go through `dgemm`/`zgemm`, `dgemv` and `dger`/`zgeru` instead. With 50 right-hand sides on a 28k-node
+FEM matrix (one thread), a solve took 3.4 s at `-O2 -fopenmp`, 2.2 s with `-O3 -march=native` or with
+OpenBLAS, against 4.0 s for `matlab/blqmr.m`.
 
 On an NVIDIA TITAN V (complex symmetric FEM-like systems, tolerance 1e-8), the device solves
 were 3-25x faster than one CPU thread and 2-13x faster than 16 threads, e.g. a 7-point 3D

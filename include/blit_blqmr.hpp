@@ -64,6 +64,33 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+    #include <omp.h>
+#endif
+
+/*
+ * Define BLIT_USE_BLAS (and link a BLAS, e.g. -lopenblas) to run the n x m block products
+ * of the host solver through dgemm/zgemm, dgemv/zgemv and dger/zgeru; without it the
+ * header uses its own blocked, OpenMP-parallel loops and needs no library.
+ */
+#ifdef BLIT_USE_BLAS
+extern "C" {
+    void dgemm_(const char*, const char*, const int*, const int*, const int*, const double*, const double*, const int*,
+                const double*, const int*, const double*, double*, const int*);
+    void zgemm_(const char*, const char*, const int*, const int*, const int*, const std::complex<double>*,
+                const std::complex<double>*, const int*, const std::complex<double>*, const int*, const std::complex<double>*,
+                std::complex<double>*, const int*);
+    void dgemv_(const char*, const int*, const int*, const double*, const double*, const int*, const double*, const int*,
+                const double*, double*, const int*);
+    void zgemv_(const char*, const int*, const int*, const std::complex<double>*, const std::complex<double>*, const int*,
+                const std::complex<double>*, const int*, const std::complex<double>*, std::complex<double>*, const int*);
+    void dger_(const int*, const int*, const double*, const double*, const int*, const double*, const int*, double*,
+               const int*);
+    void zgeru_(const int*, const int*, const std::complex<double>*, const std::complex<double>*, const int*,
+                const std::complex<double>*, const int*, std::complex<double>*, const int*);
+}
+#endif
+
 namespace blit {
 
 /*===========================================================================*/
@@ -404,27 +431,173 @@ Blk<T> ctr(const Blk<T>& x) {
     return z;
 }
 
-/** @brief x.' * y over the long dimension (no conjugate: the quasi inner product) */
+#ifdef BLIT_USE_BLAS
+inline void blas_gemm(const char* ta, int m, int n, int k, double alpha, const double* a, int lda, const double* b, int ldb,
+                      double beta, double* c, int ldc) {
+    dgemm_(ta, "N", &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c, &ldc);
+}
+inline void blas_gemm(const char* ta, int m, int n, int k, std::complex<double> alpha, const std::complex<double>* a, int lda,
+                      const std::complex<double>* b, int ldb, std::complex<double> beta, std::complex<double>* c, int ldc) {
+    zgemm_(ta, "N", &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c, &ldc);
+}
+inline void blas_gemv_t(int m, int n, const double* a, int lda, const double* x, double* y) {
+    const double one = 1, zero = 0;
+    const int inc = 1;
+    dgemv_("T", &m, &n, &one, a, &lda, x, &inc, &zero, y, &inc);
+}
+inline void blas_gemv_t(int m, int n, const std::complex<double>* a, int lda, const std::complex<double>* x, std::complex<double>* y) {
+    const std::complex<double> one(1), zero(0);
+    const int inc = 1;
+    zgemv_("T", &m, &n, &one, a, &lda, x, &inc, &zero, y, &inc);   // plain transpose: the bilinear form
+}
+inline void blas_ger(int m, int n, double alpha, const double* x, const double* y, double* a, int lda) {
+    const int inc = 1;
+    dger_(&m, &n, &alpha, x, &inc, y, &inc, a, &lda);
+}
+inline void blas_ger(int m, int n, std::complex<double> alpha, const std::complex<double>* x, const std::complex<double>* y,
+                     std::complex<double>* a, int lda) {
+    const int inc = 1;
+    zgeru_(&m, &n, &alpha, x, &inc, y, &inc, a, &lda);
+}
+#endif
+
+/** @brief Asks the compiler to vectorize the next loop (with OpenMP; -O3 vectorizes it anyway) */
+#ifdef _OPENMP
+    #define BLIT_SIMD _Pragma("omp simd")
+#else
+    #define BLIT_SIMD
+#endif
+
+/** @brief x.' y (no conjugate) with four partial sums, which the compiler can vectorize */
+template<class T>
+T dot4(const T* x, const T* y, std::size_t n) {
+    T s0(0), s1(0), s2(0), s3(0);
+    std::size_t i = 0;
+
+    for (; i + 4 <= n; i += 4) {
+        s0 += x[i] * y[i];
+        s1 += x[i + 1] * y[i + 1];
+        s2 += x[i + 2] * y[i + 2];
+        s3 += x[i + 3] * y[i + 3];
+    }
+
+    for (; i < n; ++i) {
+        s0 += x[i] * y[i];
+    }
+
+    return (s0 + s1) + (s2 + s3);
+}
+
+/** @brief Rows per block of the host's n x m kernels (a block of x and y stays in cache) */
+static const std::size_t kRowBlock = 512;
+
+/**
+ * @brief x.' * y over the long dimension (no conjugate: the quasi inner product). Without
+ * BLAS: the rows are split in fixed blocks, each block's partial m x m sums are formed in
+ * parallel and added in block order, so the result does not depend on the thread count
+ */
 template<class T>
 Blk<T> tdot(const Blk<T>& x, const Blk<T>& y) {
     Blk<T> z(x.c, y.c);
 
-    for (std::size_t i = 0; i < x.c; ++i) {
-        const T* xc = &x.a[i * x.r];
+    if (x.r == 0 || x.c == 0 || y.c == 0) {
+        return z;
+    }
+
+#ifdef BLIT_USE_BLAS
+    blas_gemm("T", static_cast<int>(x.c), static_cast<int>(y.c), static_cast<int>(x.r), T(1), x.a.data(), static_cast<int>(x.r),
+              y.a.data(), static_cast<int>(y.r), T(0), z.a.data(), static_cast<int>(z.r));
+#else
+    const std::size_t nb = (x.r + kRowBlock - 1) / kRowBlock, mm = x.c * y.c;
+    std::vector<T> part(nb * mm, T(0));
+    const std::int64_t nbi = static_cast<std::int64_t>(nb);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (nb > 1 && x.r * mm > 100000)
+#endif
+
+    for (std::int64_t b = 0; b < nbi; ++b) {
+        const std::size_t r0 = static_cast<std::size_t>(b) * kRowBlock, r1 = std::min(x.r, r0 + kRowBlock), mx = x.c;
+        T* pz = &part[static_cast<std::size_t>(b) * mm];
+        // this block of x by rows, so that z(:, j) += x(k, :).' y(k, j) is a contiguous update
+        std::vector<T> xt((r1 - r0) * mx);
+
+        for (std::size_t i = 0; i < mx; ++i) {
+            const T* xc = &x.a[i * x.r];
+
+            for (std::size_t k = r0; k < r1; ++k) {
+                xt[(k - r0) * mx + i] = xc[k];
+            }
+        }
 
         for (std::size_t j = 0; j < y.c; ++j) {
             const T* yc = &y.a[j * y.r];
-            T s(0);
+            T* zc = pz + j * mx;
 
-            for (std::size_t k = 0; k < x.r; ++k) {
-                s += xc[k] * yc[k];
+            for (std::size_t k = r0; k < r1; ++k) {
+                const T yv = yc[k];
+                const T* xr = &xt[(k - r0) * mx];
+
+                BLIT_SIMD
+
+                for (std::size_t i = 0; i < mx; ++i) {
+                    zc[i] += xr[i] * yv;
+                }
             }
-
-            z(i, j) = s;
         }
     }
 
+    for (std::size_t b = 0; b < nb; ++b) {
+        for (std::size_t e = 0; e < mm; ++e) {
+            z.a[e] += part[b * mm + e];
+        }
+    }
+
+#endif
     return z;
+}
+
+/** @brief y += x * s (x: n x k, s: k x c, y: n x c); without BLAS, parallel over row blocks */
+template<class T>
+void gemm_acc(Blk<T>& y, const Blk<T>& x, const Blk<T>& s) {
+    if (y.r == 0 || y.c == 0 || x.c == 0) {
+        return;
+    }
+
+#ifdef BLIT_USE_BLAS
+    blas_gemm("N", static_cast<int>(y.r), static_cast<int>(y.c), static_cast<int>(x.c), T(1), x.a.data(), static_cast<int>(x.r),
+              s.a.data(), static_cast<int>(s.r), T(1), y.a.data(), static_cast<int>(y.r));
+#else
+    const std::size_t n = y.r, nb = (n + kRowBlock - 1) / kRowBlock;
+    const std::int64_t nbi = static_cast<std::int64_t>(nb);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (nb > 1 && n * y.c * x.c > 100000)
+#endif
+
+    for (std::int64_t b = 0; b < nbi; ++b) {
+        const std::size_t r0 = static_cast<std::size_t>(b) * kRowBlock, r1 = std::min(n, r0 + kRowBlock);
+
+        for (std::size_t c = 0; c < y.c; ++c) {
+            T* yc = &y.a[c * n];
+
+            for (std::size_t j = 0; j < x.c; ++j) {
+                const T sv = s(j, c);
+
+                if (sv == T(0)) {
+                    continue;
+                }
+
+                const T* xc = &x.a[j * n];
+
+                BLIT_SIMD
+
+                for (std::size_t i = r0; i < r1; ++i) {
+                    yc[i] += xc[i] * sv;
+                }
+            }
+        }
+    }
+
+#endif
 }
 
 /** @brief The largest column 2-norm (NaN if any column is NaN) */
@@ -476,13 +649,7 @@ void qqr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
 
     for (std::size_t k = 0; k < n; ++k) {
         T* qk = &q.a[k * q.r];
-        T s(0);
-
-        for (std::size_t i = 0; i < q.r; ++i) {
-            s += qk[i] * qk[i];
-        }
-
-        const T rk = std::sqrt(s);
+        const T rk = std::sqrt(dot4(qk, qk, q.r));
         r(k, k) = rk;
 
         if (std::abs(rk) > 1e-14) {
@@ -492,20 +659,41 @@ void qqr(const Blk<T>& a, Blk<T>& q, Blk<T>& r) {
                 qk[i] *= inv;
             }
 
+            if (k + 1 == n) {
+                continue;
+            }
+
+            // the later columns: r(k, j) = qk.' qj, qj -= r(k, j) qk (independent of each other)
+#ifdef BLIT_USE_BLAS
+            const int rows = static_cast<int>(q.r), rest = static_cast<int>(n - k - 1);
+            std::vector<T> d(rest);
+            blas_gemv_t(rows, rest, &q.a[(k + 1) * q.r], rows, qk, d.data());
+            blas_ger(rows, rest, T(-1), qk, d.data(), &q.a[(k + 1) * q.r], rows);
+
             for (std::size_t j = k + 1; j < n; ++j) {
+                r(k, j) = d[j - k - 1];
+            }
+
+#else
+            const std::int64_t j0 = static_cast<std::int64_t>(k + 1), j1 = static_cast<std::int64_t>(n);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if ((n - k - 1) * q.r > 100000)
+#endif
+
+            for (std::int64_t jj = j0; jj < j1; ++jj) {
+                const std::size_t j = static_cast<std::size_t>(jj);
                 T* qj = &q.a[j * q.r];
-                T d(0);
-
-                for (std::size_t i = 0; i < q.r; ++i) {
-                    d += qk[i] * qj[i];
-                }
-
+                const T d = dot4(qk, qj, q.r);
                 r(k, j) = d;
+
+                BLIT_SIMD
 
                 for (std::size_t i = 0; i < q.r; ++i) {
                     qj[i] -= d * qk[i];
                 }
             }
+
+#endif
         } else {
             std::fill(qk, qk + q.r, T(0));
         }
@@ -854,39 +1042,10 @@ struct HostOps {
         return z;
     }
 
-    /** @brief y = y + sum of x_t s_t, row by row in the device kernel's order */
+    /** @brief y = y + sum of x_t s_t (one block product per term, in order) */
     void acc(M& y, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
-        const std::size_t rows = y.r, mc = y.c;
-        const std::int64_t nr = static_cast<std::int64_t>(rows);
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (rows > 20000)
-#endif
-
-        for (std::int64_t i = 0; i < nr; ++i) {
-            T o[64];
-            std::vector<T> big(mc > 64 ? mc : 0);
-            T* op = mc > 64 ? big.data() : o;
-
-            for (std::size_t c = 0; c < mc; ++c) {
-                op[c] = y.a[i + c * rows];
-            }
-
-            for (const auto& t : terms) {
-                const M& x = *t.first;
-                const Blk<T>& s = *t.second;
-
-                for (std::size_t j = 0; j < x.c; ++j) {
-                    const T xv = x.a[i + j * rows];
-
-                    for (std::size_t c = 0; c < mc; ++c) {
-                        op[c] += xv * s(j, c);
-                    }
-                }
-            }
-
-            for (std::size_t c = 0; c < mc; ++c) {
-                y.a[i + c * rows] = op[c];
-            }
+        for (const auto& t : terms) {
+            gemm_acc(y, *t.first, *t.second);
         }
     }
 
@@ -922,7 +1081,9 @@ struct HostOps {
 
     /** @brief The largest column norm of x * s */
     double max_colnorm_of(const M& x, const Blk<T>& s) {
-        return max_colnorm(mul(x, s));
+        M y(x.r, s.c);
+        gemm_acc(y, x, s);
+        return max_colnorm(y);
     }
 };
 
