@@ -22,7 +22,7 @@ pretty:
 	    --suffix=none \
 	    --formatted \
 	    --break-blocks \
-	   "include/*.h" "cpp/example/*.c*" "matlab/src/*.c" "src/*.c"
+	   "include/*.h" "include/*.hpp" "cpp/example/*.c*" "cpp/test/*.c*" "cpp/test/*.hpp" "matlab/src/*.c" "src/*.c"
 	mh_style --fix .
 
 .DEFAULT_GOAL=all

@@ -1,0 +1,90 @@
+################################################################################
+#  Blit: tests and benchmark of the header-only block QMR solver
+#
+#  make            build and run the host tests (and the blqmr.m cross-check when
+#                  octave is installed)
+#  make ocl        build and run the tests with the OpenCL backend (-DBLIT_OPENCL)
+#  make fortran    also cross-check with Blit's Fortran solver, built from ../../src
+#                  into build/fortran (needs gfortran, UMFPACK, LAPACK and BLAS)
+#  make bench      timing: host (1 thread, OpenMP) vs the OpenCL device
+#  make quick      the OpenCL tests on smaller systems
+#  make clean
+#
+#  Blit - An open-source library for block iterative sparse linear solvers
+#  Copyright 2011,2026 Qianqian Fang <q.fang at neu.edu>
+################################################################################
+
+CXX      ?= g++
+FC       ?= gfortran
+CC       ?= gcc
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
+INCLUDE  := -I../../include
+BINDIR   := bin
+FBUILD   := build/fortran
+SRCDIR   := ../../src
+HEADERS  := ../../include/blit_blqmr.hpp ../../include/blit_blqmr_ocl.hpp systems.hpp
+
+ifeq ($(FC),f77)
+    FC := gfortran
+endif
+
+FSRC     := blit_const blit_matrixutil blit_sparseutil blit_ilupcond blit_blqmr blit_blqmr_f2py
+FOBJS    := $(addprefix $(FBUILD)/, $(addsuffix .o, $(FSRC))) $(FBUILD)/umf4_f77wrapper.o $(FBUILD)/blit_blas_threads.o
+FLIBS    := -lumfpack -llapack -lblas -lgfortran
+
+all: test
+
+test: $(BINDIR)/blqmr_test
+	./$(BINDIR)/blqmr_test
+
+ocl: $(BINDIR)/blqmr_test_ocl
+	./$(BINDIR)/blqmr_test_ocl
+
+quick: $(BINDIR)/blqmr_test_ocl
+	./$(BINDIR)/blqmr_test_ocl --quick
+
+fortran: $(BINDIR)/blqmr_test_fortran
+	./$(BINDIR)/blqmr_test_fortran
+
+bench: $(BINDIR)/blqmr_bench
+	./$(BINDIR)/blqmr_bench
+
+$(BINDIR):
+	mkdir -p $(BINDIR)
+
+$(BINDIR)/blqmr_test: blqmr_test.cpp $(HEADERS) | $(BINDIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -o $@ $<
+
+$(BINDIR)/blqmr_test_ocl: blqmr_test.cpp $(HEADERS) | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -DBLIT_OPENCL $(INCLUDE) -o $@ $< -ldl
+
+$(BINDIR)/blqmr_test_fortran: blqmr_test.cpp $(HEADERS) $(FBUILD)/libblitf.a | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -DBLIT_OPENCL -DBLIT_FORTRAN_CHECK $(INCLUDE) -o $@ $< $(FBUILD)/libblitf.a $(FLIBS) -fopenmp -ldl
+
+$(BINDIR)/blqmr_bench: blqmr_bench.cpp $(HEADERS) | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -fopenmp -DBLIT_OPENCL $(INCLUDE) -o $@ $< -ldl
+
+# Blit's Fortran library, built out of tree for the cross-check
+$(FBUILD):
+	mkdir -p $(FBUILD)
+
+$(FBUILD)/%.o: $(SRCDIR)/%.f90 | $(FBUILD)
+	$(FC) -cpp -O2 -fopenmp -I$(SRCDIR) -J$(FBUILD) -c $< -o $@
+
+$(FBUILD)/%.o: $(SRCDIR)/%.c | $(FBUILD)
+	$(CC) -O2 -I/usr/include/suitesparse -c $< -o $@
+
+# module order
+$(FBUILD)/blit_matrixutil.o: $(FBUILD)/blit_const.o
+$(FBUILD)/blit_sparseutil.o: $(FBUILD)/blit_matrixutil.o
+$(FBUILD)/blit_ilupcond.o: $(FBUILD)/blit_sparseutil.o
+$(FBUILD)/blit_blqmr.o: $(FBUILD)/blit_ilupcond.o
+$(FBUILD)/blit_blqmr_f2py.o: $(FBUILD)/blit_blqmr.o
+
+$(FBUILD)/libblitf.a: $(FOBJS)
+	ar rcs $@ $^
+
+clean:
+	rm -rf $(BINDIR) build
+
+.PHONY: all test ocl quick fortran bench clean
