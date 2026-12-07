@@ -779,7 +779,8 @@ blit::Result<cd> res = blit::blqmr(A, B, nrhs, opt);   // B: n x nrhs, column-ma
   `blit::CsrMatrix<T>`, or a dense matrix with `blit::blqmr_dense(A, n, B, nrhs, opt)`.
 - Options: `tol`, `maxit` (negative: min(n, 20), as `blqmr.m`), `precond`, `residual` (stop on the
   true residual), `blocksize` (solve the right-hand sides in batches), `rankcheck`, `verbose`,
-  `gpu`, `device`, and an initial guess as the last argument of `blqmr`.
+  `gpu`, `device`, and an initial guess as the last argument of `blqmr`. On the device, more than 64
+  right-hand sides are solved in batches of 64.
 - `flag`: 0 converged, 1 iteration limit, 2 rank-deficient preconditioner, 3 stagnation,
   4 rank loss of the block (the same codes as the MATLAB and Fortran interfaces).
 

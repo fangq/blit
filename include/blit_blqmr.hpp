@@ -262,7 +262,7 @@ struct Options {
     Preconditioner<T> precond;  /**< the preconditioner (none by default) */
     bool residual = false;      /**< true: stop on the true residual B - A x instead of the quasi-residual */
     bool verbose = false;       /**< print the convergence message and warnings (stderr) */
-    std::size_t blocksize = 0;  /**< solve the right-hand sides in batches of this size (0: all at once) */
+    std::size_t blocksize = 0;  /**< solve the right-hand sides in batches of this size (0: all at once; the device takes up to 64) */
     bool rankcheck = true;      /**< check the true residual after convergence (flag 4 on a lost-rank block) */
     bool gpu = false;           /**< run on the OpenCL device (needs BLIT_OPENCL; falls back to the host) */
     int device = 0;             /**< index among the OpenCL devices with double precision */
@@ -1547,7 +1547,7 @@ Result<T> drive(const Operator<T>& op, const T* B, std::size_t nrhs, const Optio
     }
 
     if (device && bs > DevOps<T>::max_cols) {
-        bs = DevOps<T>::max_cols;   // the device kernels take blocks of up to 16 columns
+        bs = DevOps<T>::max_cols;   // the device kernels take blocks of up to 64 columns
     }
 
 #else

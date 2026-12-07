@@ -593,23 +593,28 @@ int main(int argc, char** argv) {
     }
 
     if (g_device) {
-        std::printf("\n[6] device with 16 < m (batches of 16)\n");
+        std::printf("\n[6] device with 16 < m: one block up to 64 columns (Gram kernel with several entries per item)\n");
         blit::Options<cplx> oc;
         oc.tol = 1e-8;
         oc.maxit = 5000;
-        oc.gpu = true;
-        oc.residual = true;
-        const std::vector<cplx> B = rhs<cplx>(fem.n, 20);
-        const blit::Result<cplx> r = blit::blqmr(view(fem), B.data(), 20, oc);
-        const double tr = true_relres(fem, r.x, B, 20);
-        oc.gpu = false;
-        oc.blocksize = 16;
-        const blit::Result<cplx> h = blit::blqmr(view(fem), B.data(), 20, oc);
-        const double th = true_relres(fem, h.x, B, 20);
-        // a large block drifts: the updated residual of the recurrence and B - A X part (host and device alike)
-        std::printf("  m=20, true-residual mode, device: flag %d iter %d relres %.2e, ||AX-B||/||B|| %.2e"
-                    " (host, batches of 16: iter %d, %.2e)\n", r.flag, r.iter, r.relres, tr, h.iter, th);
-        CHECK(r.flag == 0 && h.flag == 0 && tr < 2 * th + oc.tol, "m=20 device");
+        solve_case(fem, 20, oc, "complex FEM, m=20 (one block)", -1, true);
+        blit::Options<double> od;
+        od.tol = 1e-8;
+        od.maxit = 5000;
+        solve_case(spd, 17, od, "real SPD, m=17 (one block)");
+        // wider than the device takes: batches of 64 on the device, compared with the host's
+        const std::size_t mw = 70;
+        const std::vector<double> B = rhs<double>(spd.n, mw);
+        od.gpu = true;
+        const blit::Result<double> r = blit::blqmr(view(spd), B.data(), mw, od);
+        od.gpu = false;
+        od.blocksize = 64;
+        const blit::Result<double> h = blit::blqmr(view(spd), B.data(), mw, od);
+        const double tr = true_relres(spd, r.x, B, mw), dx = reldiff(r.x, h.x);
+        std::printf("  real SPD, m=70: device (batches of 64) flag %d iter %d true %.2e, host (batches of 64) iter %d,"
+                    " |xd-xh|/|xh| %.1e\n", r.flag, r.iter, tr, h.iter, dx);
+        CHECK(r.device && r.flag == 0 && h.flag == 0 && tr <= 100 * od.tol && dx <= 10 * od.tol && std::abs(r.iter - h.iter) <= 1,
+              "m=70 device batches");
     }
 
     if (use_octave && std::system("command -v octave > /dev/null 2>&1") == 0) {

@@ -508,7 +508,7 @@ namespace detail {
 /** \brief The block operations of solve() on the OpenCL device (see the file header) */
 template<class T>
 struct DevOps {
-    static constexpr std::size_t max_cols = 16;
+    static constexpr std::size_t max_cols = 64;   ///< the widest block of one device solve (private arrays of MM)
     static constexpr bool cplx = !std::is_same<T, double>::value;
     typedef ocl::cl_kernel cl_kernel_t;
     typedef ocl::cl_ulong cl_ulong;
@@ -832,24 +832,19 @@ struct DevOps {
 
     /**
      * @brief x.' y (bil) or x' x (otherwise), m x m; with herm, x' x as well. A work group
-     * stages a chunk of rows of x and y in local memory; each entry of the result has
-     * R = 256 / parts items which split the chunk's rows; the groups' partial sums are
-     * added on the host in a fixed order
+     * stages a chunk of rows of x and y in local memory. With up to 256 entries (parts), each
+     * entry has R = 256 / parts items which split the chunk's rows; with more (m > 16, or
+     * m > 11 with herm), each item accumulates K = ceil(parts / 256) entries over all rows.
+     * The groups' partial sums are added on the host in a fixed order
      */
     Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
         const std::size_t mm = m * m, parts = herm ? 2 * mm : mm, R = std::max<std::size_t>(1, 256 / parts);
+        const std::size_t K = (parts + 255) / 256;
         const std::size_t ch = std::min<std::size_t>(256, 32768 / (2 * m * sizeof(T)));
         const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), 224);
-        const std::string body = prelude() + "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
-                                 "\n#define PARTS " + std::to_string(parts) + "\n"
-                                 "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
-                                 "void blit_k(const ulong n, __global const T* X, __global const T* Y, __global T* P) {\n"
-                                 "  __local T xs[CH * MM], ys[CH * MM];\n"
-                                 "  __local T sh[256];\n"
-                                 "  const int lid = get_local_id(0), e = lid / R, sub = lid % R;\n"
-                                 "  const int a = e % MM, b = (e / MM) % MM;\n"
-                                 "  const ulong G = get_num_groups(0);\n"
-                                 "  T acc = ZERO;\n"
+        const std::string term = herm ? "e < MM * MM ? MUL(xs[r + a * CH], ys[r + b * CH]) : MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])" :
+                                 bil ? "MUL(xs[r + a * CH], ys[r + b * CH])" : "MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])";
+        const std::string load = std::string("  const ulong G = get_num_groups(0);\n") +
                                  "  for (ulong c0 = get_group_id(0) * CH; c0 < n; c0 += G * CH) {\n"
                                  "    const int rows = (int)min((ulong)CH, n - c0);\n"
                                  "    for (int q = lid; q < rows * MM; q += 256) {\n"
@@ -857,22 +852,48 @@ struct DevOps {
                                  "      xs[r + c * CH] = X[c0 + r + c * n];\n" +
                                  std::string(bil ? "      ys[r + c * CH] = Y[c0 + r + c * n];\n" : "") +
                                  "    }\n"
-                                 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                                 "    if (e < PARTS) {\n"
-                                 "      for (int r = sub; r < rows; r += R) acc += " +
-                                 std::string(herm ? "e < MM * MM ? MUL(xs[r + a * CH], ys[r + b * CH]) : MUL(CONJ(xs[r + a * CH]), xs[r + b * CH]);\n" :
-                                             bil ? "MUL(xs[r + a * CH], ys[r + b * CH]);\n" : "MUL(CONJ(xs[r + a * CH]), xs[r + b * CH]);\n") +
-                                 "    }\n"
-                                 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-                                 "  }\n"
-                                 "  sh[lid] = acc;\n"
-                                 "  barrier(CLK_LOCAL_MEM_FENCE);\n"
-                                 "  if (sub == 0 && e < PARTS) {\n"
-                                 "    T t = ZERO;\n"
-                                 "    for (int k = 0; k < R; ++k) t += sh[lid + k];\n"
-                                 "    P[get_group_id(0) * PARTS + e] = t;\n"
-                                 "  }\n"
-                                 "}\n";
+                                 "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+        std::string body = prelude() + "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
+                           "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) + "\n"
+                           "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
+                           "void blit_k(const ulong n, __global const T* X, __global const T* Y, __global T* P) {\n"
+                           "  __local T xs[CH * MM], ys[CH * MM];\n";
+
+        if (K == 1) {
+            body += "  __local T sh[256];\n"
+                    "  const int lid = get_local_id(0), e = lid / R, sub = lid % R;\n"
+                    "  const int a = e % MM, b = (e / MM) % MM;\n"
+                    "  T acc = ZERO;\n" + load +
+                    "    if (e < PARTS) {\n"
+                    "      for (int r = sub; r < rows; r += R) acc += " + term + ";\n"
+                    "    }\n"
+                    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+                    "  }\n"
+                    "  sh[lid] = acc;\n"
+                    "  barrier(CLK_LOCAL_MEM_FENCE);\n"
+                    "  if (sub == 0 && e < PARTS) {\n"
+                    "    T t = ZERO;\n"
+                    "    for (int k = 0; k < R; ++k) t += sh[lid + k];\n"
+                    "    P[get_group_id(0) * PARTS + e] = t;\n"
+                    "  }\n"
+                    "}\n";
+        } else {
+            body += "  const int lid = get_local_id(0);\n"
+                    "  T acc[K];\n"
+                    "  for (int k = 0; k < K; ++k) acc[k] = ZERO;\n" + load +
+                    "    for (int k = 0; k < K; ++k) {\n"
+                    "      const int e = lid + 256 * k, a = e % MM, b = (e / MM) % MM;\n"
+                    "      if (e < PARTS) for (int r = 0; r < rows; ++r) acc[k] += " + term + ";\n"
+                    "    }\n"
+                    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+                    "  }\n"
+                    "  for (int k = 0; k < K; ++k) {\n"
+                    "    const int e = lid + 256 * k;\n"
+                    "    if (e < PARTS) P[get_group_id(0) * PARTS + e] = acc[k];\n"
+                    "  }\n"
+                    "}\n";
+        }
+
         const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, groups * parts * sizeof(T));
         cl_kernel_t k = ctx.kernel(body);
         args(k) << cl_ulong(n) << x.buf << (bil ? y.buf : x.buf) << Pb;
