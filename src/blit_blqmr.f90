@@ -33,7 +33,7 @@ end module blit_ilupcond_stub
 #endif
 
 module blit_blqmr_real
-        use iso_c_binding, only: c_char,c_size_t,c_int,c_double,c_ptr
+        use iso_c_binding, only: c_char,c_size_t,c_int,c_double,c_ptr,c_null_ptr,c_loc,c_f_pointer,c_associated
         use blit_precision
 #ifdef NO_UMFPACK
         use blit_ilupcond_stub
@@ -61,8 +61,8 @@ module blit_blqmr_real
                 type (ILUPcond) :: ilu
 #endif
                 real(c_double) :: qtol, droptol, res, relres
+                type(c_ptr) :: jdiag = c_null_ptr   ! Jacobi: sqrt of the diagonal, n values of this solver (BLQMRPrep)
         end type BLQMRSolver
-        real(kind=Kdouble), allocatable :: jacobi_sqrt_diag(:)
 save
 
 
@@ -82,7 +82,7 @@ end module blit_blqmr_real
 !--------------------------------------------------------------------------
 
 module blit_blqmr_complex
-        use iso_c_binding, only: c_char,c_size_t,c_int,c_double
+        use iso_c_binding, only: c_char,c_size_t,c_int,c_double,c_ptr,c_null_ptr,c_loc,c_f_pointer,c_associated
         use blit_precision
 #ifdef NO_UMFPACK
         use blit_ilupcond_stub
@@ -110,8 +110,8 @@ module blit_blqmr_complex
                 type (ILUPcond) :: ilu
 #endif
                 real(c_double) :: qtol, droptol, res, relres
+                type(c_ptr) :: jdiag = c_null_ptr   ! Jacobi: sqrt of the diagonal, n values of this solver (BLQMRPrep)
         end type BLQMRSolver
-        complex(kind=Kdouble), allocatable :: jacobi_sqrt_diag(:)
 save
 
 contains

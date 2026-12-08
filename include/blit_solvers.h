@@ -115,14 +115,18 @@ typedef struct Blit_BLQMRSolver {
                              2 = ILU-split,
                              3 = Jacobi-split */
 
+    int nblock;         /**< Right-hand sides per block of the OpenMP solve (BLQMRSolveOMP) */
+
+    /* Embedded preconditioner structure */
+    ILUPcond ilu;       /**< ILU preconditioner data (embedded, not a pointer) */
+
     /* Floating-point parameters */
     double qtol;        /**< Convergence tolerance for relative residual (default: 1e-6) */
     double droptol;     /**< Drop tolerance for ILU factorization (default: 1e-3) */
     double res;         /**< Absolute residual norm at termination */
     double relres;      /**< Relative residual norm at termination (res/res0) */
 
-    /* Embedded preconditioner structure */
-    ILUPcond ilu;       /**< ILU preconditioner data (embedded, not a pointer) */
+    void* jdiag;        /**< Jacobi preconditioner: sqrt of the diagonal, owned by this solver */
 } BLQMRSolver;
 
 /**

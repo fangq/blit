@@ -55,8 +55,9 @@ ocl: $(BINDIR)/blqmr_test_ocl
 quick: $(BINDIR)/blqmr_test_ocl
 	./$(BINDIR)/blqmr_test_ocl --quick
 
-fortran: $(BINDIR)/blqmr_test_fortran
+fortran: $(BINDIR)/blqmr_test_fortran $(BINDIR)/jacobi_test
 	./$(BINDIR)/blqmr_test_fortran
+	./$(BINDIR)/jacobi_test
 
 bench: $(BINDIR)/blqmr_bench
 	./$(BINDIR)/blqmr_bench
@@ -99,8 +100,16 @@ $(FBUILD)/blit_ilupcond.o: $(FBUILD)/blit_sparseutil.o
 $(FBUILD)/blit_blqmr.o: $(FBUILD)/blit_ilupcond.o
 $(FBUILD)/blit_blqmr_f2py.o: $(FBUILD)/blit_blqmr.o
 
+$(FBUILD)/blit_blqmr.o: $(SRCDIR)/blit_blqmr_sub.f90
+$(FBUILD)/blit_matrixutil.o: $(SRCDIR)/blit_matrixutil_sub.f90
+$(FBUILD)/blit_sparseutil.o: $(SRCDIR)/blit_sparseutil_sub.f90
+
 $(FBUILD)/libblitf.a: $(FOBJS)
 	ar rcs $@ $^
+
+# two Jacobi-preconditioned Fortran solvers alive at once
+$(BINDIR)/jacobi_test: jacobi_test.f90 $(FBUILD)/libblitf.a | $(BINDIR)
+	$(FC) -O2 -fopenmp -fcheck=all -I$(FBUILD) -J$(BINDIR) -o $@ $< $(FBUILD)/libblitf.a $(FLIBS)
 
 clean:
 	rm -rf $(BINDIR) build

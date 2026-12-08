@@ -54,6 +54,7 @@
         this%ilu%numeric=c_null_ptr
         this%ilu%symbolic=c_null_ptr
         this%ilu%nz=0
+        this%jdiag=c_null_ptr
 
         end subroutine BLQMROnCreate
 
@@ -72,12 +73,29 @@
         if(.not. present(isresize)) &
                 call ILUPcondDestroy(this%ilu)
 #endif
-        if (allocated(jacobi_sqrt_diag)) &
-                deallocate(jacobi_sqrt_diag)
+        call jacobi_free(this)
 
         this%state=-1;
 
         end subroutine BLQMROnDestroy
+
+!--------------------------------------------------------------------------
+!> \fn jacobi_free(this)
+!> \brief free the Jacobi diagonal of a solver (each solver has its own)
+!--------------------------------------------------------------------------
+
+        subroutine jacobi_free(this)
+        implicit none
+        type(BLQMRSolver), intent(inout) :: this
+        MTYPE(kind=Kdouble), pointer :: dg(:)
+
+        if (c_associated(this%jdiag)) then
+            call c_f_pointer(this%jdiag, dg, [this%n])
+            deallocate(dg)
+        endif
+        this%jdiag=c_null_ptr
+
+        end subroutine jacobi_free
 
 !--------------------------------------------------------------------------
 !> \fn BLQMRPrep(this, Ap, Ai, Ax, nnz)
@@ -92,6 +110,7 @@
         MTYPE(kind=Kdouble), intent(inout) :: Ax(nnz)
         integer :: i, j
         MTYPE(kind=Kdouble) :: diag_val
+        MTYPE(kind=Kdouble), pointer :: jacobi_sqrt_diag(:)
 
         if(this%pcond_type > 0) then
             select case(this%pcond_type)
@@ -108,7 +127,7 @@
 #endif
 
             case(3)  ! Jacobi-split
-                if (allocated(jacobi_sqrt_diag)) deallocate(jacobi_sqrt_diag)
+                call jacobi_free(this)
                 allocate(jacobi_sqrt_diag(this%n))
                 
                 do i = 1, this%n
@@ -122,6 +141,7 @@
                     if (abs(diag_val) < 1.0d-14) diag_val = 1.0_Kdouble
                     jacobi_sqrt_diag(i) = sqrt(diag_val)
                 enddo
+                this%jdiag = c_loc(jacobi_sqrt_diag(1))
                 
             case default
                 this%pcond_type = 0
@@ -147,7 +167,7 @@
 !>
 !> The preconditioner is prepared once and shared read-only across threads:
 !> - ILU: UMFPACK numeric handle is only read by umf4solr
-!> - Jacobi: jacobi_sqrt_diag is module-level and read-only during solve
+!> - Jacobi: the diagonal (this%jdiag) belongs to this solver and is only read
 !--------------------------------------------------------------------------
 
         subroutine BLQMRSolveOMP(this, Ap, Ai, Ax, nnz, x, b, nrhs)
@@ -200,6 +220,7 @@
             qmr_pool(tid)%res        = 1e100_Kdouble
             qmr_pool(tid)%relres     = 1e100_Kdouble
             qmr_pool(tid)%ilu        = this%ilu
+            qmr_pool(tid)%jdiag      = this%jdiag   ! shared read-only, owned by this
             qmr_pool(tid)%state      = 1
         enddo
 
@@ -282,6 +303,7 @@
         MTYPE(kind=Kdouble),dimension(this%n,nrhs)  :: vt
         MTYPE(kind=Kdouble),dimension(this%n,nrhs,3)  :: v,p
         MTYPE(kind=Kdouble) :: one, zero, negone
+        MTYPE(kind=Kdouble), pointer :: jacobi_sqrt_diag(:) => null()   ! this solver's (Jacobi)
 #if MTYPEID == MTYPEID_COMPLEX
         real(kind=Kdouble),dimension(this%n,nrhs,2) :: rtmp
 #endif
@@ -294,6 +316,10 @@
         negone = -1.0_Kdouble
 
         if(this%state==0) call BLQMRPrep(this, Ap, Ai, Ax, nnz)
+        if(this%pcond_type==3) then
+            if(.not. c_associated(this%jdiag)) call BLQMRPrep(this, Ap, Ai, Ax, nnz)
+            call c_f_pointer(this%jdiag, jacobi_sqrt_diag, [nn])
+        endif
 
         ! Initialize all arrays
         v=0.0_Kdouble; vt=0.0_Kdouble; p=0.0_Kdouble
