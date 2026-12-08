@@ -11,18 +11,21 @@
  *          with -lcudart -lcublas -lcusparse (no CUDA compiler is needed: every device
  *          operation is a CUDA library call). The recurrence and the quasi-QR are those of
  *          the OpenCL backend (GpuOpsBase); the n x m blocks stay on the device:
- *          - A * X: cusparseSpMM on compressed rows (32-bit indices when they fit), or
- *            cublas gemm for a dense A;
- *          - combinations X1 S1 + X2 S2 + X3 S3: cublas gemm per term (with independent
- *            column groups, a strided batched gemm over the groups' diagonal blocks); the
- *            m x m matrices travel through a pinned staging ring, so an upload does not wait
- *            for the work queued before it;
+ *          - A * X: cusparseSpMM on compressed rows (32-bit indices when they fit; a wide
+ *            block over many rows by rows, with cublas transposes), or cublas gemm for a
+ *            dense A;
+ *          - combinations X1 S1 + X2 S2 + X3 S3: with column groups up to 8 wide, the
+ *            backends' shared one-pass kernel (kern::comb_src); otherwise cublas gemm per
+ *            term (with column groups, a strided batched gemm over the groups' diagonal
+ *            blocks); the m x m matrices travel through a pinned staging ring, so an upload
+ *            does not wait for the work queued before it;
  *          - preconditioners: a diagonal by cublas dgmm, triangular factors by cusparseSpSM;
  *            a callback on the host.
  *          - the Gram products X.' Y, X' X by the backends' shared reduction kernel
  *            (kern::gram_plan) and a second kernel that adds its partial sums, compiled at
  *            run time with NVRTC (also link -lnvrtc -lcuda); cublas gemm for wide blocks
- *            over very long columns. Column groups get their diagonal blocks only.
+ *            over very long columns. Column groups get their diagonal blocks only, all
+ *            groups of full width from one launch.
  *          Select it with Options::gpu = true and Options::gpuapi = 2 (or 0 when OpenCL is
  *          not compiled in; with both, 0 prefers CUDA).
  */
@@ -195,6 +198,9 @@ class Context {
     int device() const {
         return dev_;
     }
+    int sms() const {
+        return sms_;
+    }
     cudaStream_t stream() const {
         return stream_;
     }
@@ -360,6 +366,7 @@ class Context {
             check(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
             name_ = prop.name;
             cc_ = prop.major * 10 + prop.minor;
+            sms_ = prop.multiProcessorCount;
             check(cudaFree(nullptr), "cudaFree");    // the primary context, current for the driver API
             check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
             check(cublasCreate(&blas_), "cublasCreate");
@@ -390,6 +397,7 @@ class Context {
     std::vector<Slot> slots_;
     std::size_t next_ = 0;
     int cc_ = 70;
+    int sms_ = 1;
     std::map<std::string, CUfunction> kernels_;
     std::vector<CUmodule> modules_;
 };
@@ -403,6 +411,11 @@ template<> struct Types<double> {
     static cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const double* a,
                                const double* A, int lda, const double* B, int ldb, const double* b, double* C, int ldc) {
         return cublasDgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
+    }
+    /** @brief C (c x r) = A.' for an r x c A, without conjugation */
+    static cublasStatus_t transpose(cublasHandle_t h, int r, int c, const double* A, int lda, double* C, int ldc) {
+        const double one = 1, zero = 0;
+        return cublasDgeam(h, CUBLAS_OP_T, CUBLAS_OP_N, c, r, &one, A, lda, &zero, C, ldc, C, ldc);
     }
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const double* A, const double* x, double* C) {
         return cublasDdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
@@ -420,6 +433,11 @@ template<> struct Types<float> {
                                const float* A, int lda, const float* B, int ldb, const float* b, float* C, int ldc) {
         return cublasSgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
     }
+    /** @brief C (c x r) = A.' for an r x c A, without conjugation */
+    static cublasStatus_t transpose(cublasHandle_t h, int r, int c, const float* A, int lda, float* C, int ldc) {
+        const float one = 1, zero = 0;
+        return cublasSgeam(h, CUBLAS_OP_T, CUBLAS_OP_N, c, r, &one, A, lda, &zero, C, ldc, C, ldc);
+    }
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const float* A, const float* x, float* C) {
         return cublasSdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
     }
@@ -436,6 +454,11 @@ template<> struct Types<std::complex<float>> {
                                const dev* A, int lda, const dev* B, int ldb, const dev* b, dev* C, int ldc) {
         return cublasCgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
     }
+    /** @brief C (c x r) = A.' for an r x c A, without conjugation */
+    static cublasStatus_t transpose(cublasHandle_t h, int r, int c, const dev* A, int lda, dev* C, int ldc) {
+        const dev one = make_cuFloatComplex(1, 0), zero = make_cuFloatComplex(0, 0);
+        return cublasCgeam(h, CUBLAS_OP_T, CUBLAS_OP_N, c, r, &one, A, lda, &zero, C, ldc, C, ldc);
+    }
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const dev* A, const dev* x, dev* C) {
         return cublasCdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
     }
@@ -451,6 +474,11 @@ template<> struct Types<std::complex<double>> {
     static cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const dev* a,
                                const dev* A, int lda, const dev* B, int ldb, const dev* b, dev* C, int ldc) {
         return cublasZgemm(h, ta, tb, m, n, k, a, A, lda, B, ldb, b, C, ldc);
+    }
+    /** @brief C (c x r) = A.' for an r x c A, without conjugation */
+    static cublasStatus_t transpose(cublasHandle_t h, int r, int c, const dev* A, int lda, dev* C, int ldc) {
+        const dev one = make_cuDoubleComplex(1, 0), zero = make_cuDoubleComplex(0, 0);
+        return cublasZgeam(h, CUBLAS_OP_T, CUBLAS_OP_N, c, r, &one, A, lda, &zero, C, ldc, C, ldc);
     }
     static cublasStatus_t dgmm(cublasHandle_t h, int m, int n, const dev* A, const dev* x, dev* C) {
         return cublasZdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, m, x, 1, C, m);
@@ -530,6 +558,8 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
     Factor f1, f2;
     cuda::BufPtr spmm_work;
     std::size_t spmm_bytes = 0, spmm_m = 0;
+    bool spmm_row = false;
+    cuda::BufPtr xt;                        // scratch: x and A x by rows, for the sparse products
     cuda::BufPtr gbuf;                      // the Gram products' sums, one block per column group
     cuda::BufPtr rbuf;                      // the Gram kernel's partial sums (one column group at a time)
     int launches = 0, syncs = 0, host_qr = 0;
@@ -631,6 +661,26 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         return b;
     }
 
+    /**
+     * @brief Whether comb_into() uses the one-pass kernel, for column groups up to 8 wide (else
+     * cublas gemm, faster for wider groups; BLIT_CUDA_COMB=w sets the widest)
+     */
+    static bool fused_comb(std::size_t w) {
+        static const char* e = std::getenv("BLIT_CUDA_COMB");
+        static const long lim = e ? std::atol(e) : 8;
+        return static_cast<long>(w) <= lim;
+    }
+
+    /**
+     * @brief Whether A X takes x by rows: for 16 or more columns and 200000 or more rows, where
+     * cuSPARSE's row-major product (2x faster at 16-32 columns, 1.4x at 50) gains more than the
+     * two transposes cost (measured on a TITAN V; BLIT_CUDA_SPMM=row or col overrides)
+     */
+    bool spmm_rows() const {
+        static const char* e = std::getenv("BLIT_CUDA_SPMM");
+        return e && std::string(e) == "row" ? true : e && std::string(e) == "col" ? false : m >= 16 && n >= 200000;
+    }
+
     D* ptr(const M& x) const {
         return static_cast<D*>(x.buf->p);
     }
@@ -656,10 +706,30 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
             return y;
         }
 
-        cusparseDnMatDescr_t X = dn(x), Y = dn(y);
+        // wide blocks by rows (cuSPARSE reads a row's m values together), with cuBLAS transposes
+        const bool row = spmm_rows();
+        const int ni = static_cast<int>(n), mi = static_cast<int>(m);
+        const std::int64_t n64 = static_cast<std::int64_t>(n), m64 = static_cast<std::int64_t>(m);
+        cusparseDnMatDescr_t X, Y;
+
+        if (row) {
+            if (!xt || xt->bytes < 2 * bytes()) {
+                xt = std::make_shared<cuda::Buffer>(2 * bytes());
+            }
+
+            D* xr = static_cast<D*>(xt->p), *yr = xr + n * m;
+            cuda::check(cuda::Types<T>::transpose(ctx.blas(), ni, mi, ptr(x), ni, xr, mi), "geam");
+            cuda::check(cusparseCreateDnMat(&X, n64, m64, m64, xr, dtype, CUSPARSE_ORDER_ROW), "cusparseCreateDnMat");
+            cuda::check(cusparseCreateDnMat(&Y, n64, m64, m64, yr, dtype, CUSPARSE_ORDER_ROW), "cusparseCreateDnMat");
+            ++launches;
+        } else {
+            X = dn(x);
+            Y = dn(y);
+        }
+
         const cusparseSpMMAlg_t alg = CUSPARSE_SPMM_ALG_DEFAULT;
 
-        if (spmm_m != m) {
+        if (spmm_m != m || spmm_row != row) {
             std::size_t nb = 0;
             cuda::check(cusparseSpMM_bufferSize(ctx.sparse(), CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE, &one,
                                                 csr.mat, X, &zero, Y, dtype, alg, &nb), "cusparseSpMM_bufferSize");
@@ -670,12 +740,19 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
             }
 
             spmm_m = m;
+            spmm_row = row;
         }
 
         cuda::check(cusparseSpMM(ctx.sparse(), CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE, &one, csr.mat, X,
                                  &zero, Y, dtype, alg, spmm_work->p), "cusparseSpMM");
         cusparseDestroyDnMat(X);
         cusparseDestroyDnMat(Y);
+
+        if (row) {
+            cuda::check(cuda::Types<T>::transpose(ctx.blas(), mi, ni, static_cast<const D*>(xt->p) + n * m, mi, ptr(y), ni), "geam");
+            ++launches;
+        }
+
         ++launches;
         return y;
     }
@@ -734,9 +811,10 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
     }
 
     /**
-     * @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t: one gemm per
-     * term, or with column groups (block-diagonal s_t) a strided batched gemm over the
-     * groups of full width and one gemm for a narrower last group
+     * @brief y (fresh, or y itself when accumulating) = [y +] sum of x_t s_t: for narrow
+     * column groups one pass of the shared kernel; else one gemm per term, or with column
+     * groups (block-diagonal s_t) a strided batched gemm over the groups of full width and
+     * one gemm for a narrower last group
      */
     void comb_into(M& y, bool accumulate, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
         const std::size_t K = terms.size(), mm = m * m, w = group_width(), full = m / w, rest = m - full * w;
@@ -749,6 +827,31 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         }
 
         const D* sd = static_cast<const D*>(ctx.stage(S.data(), S.size() * sizeof(T)));
+
+        if (fused_comb(w)) {
+            // one pass over the rows: every input read once, y written once
+            CUfunction k = ctx.kernel(cuda::prelude(cplx, single) + "#define MM " + std::to_string(m) + "\n" +
+                                      kern::comb_src(K, w, accumulate));
+            unsigned long long nn = n;
+            void* sp = const_cast<D*>(sd), *yp = y.buf->p;
+            std::vector<void*> xs;
+            xs.reserve(K);
+
+            for (const auto& term : terms) {
+                xs.push_back(term.first->buf->p);
+            }
+
+            std::vector<void*> args = {&nn, &sp, &yp};
+
+            for (void*& xp : xs) {
+                args.push_back(&xp);
+            }
+
+            ctx.launch(k, (n + 255) / 256, args.data());
+            ++launches;
+            return;
+        }
+
         const T one(1), zero(0);
         const int ni = static_cast<int>(n), mi = static_cast<int>(m);
         t = 0;
@@ -806,13 +909,21 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         return r;
     }
 
-    /** @brief Several products of x and y (kern::Prod), m x m each, from one pass and one copy */
+    /**
+     * @brief Several products of x and y (kern::Prod), m x m each, from one pass and one copy;
+     * the column groups of full width share one kernel launch (and the narrower last one has
+     * its own)
+     */
     void gram_multi(const M& x, const M& y, const std::vector<kern::Prod>& prods, const std::vector<Blk<T>*>& out) {
-        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = prods.size();
+        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = prods.size(), full = m / w;
         struct Part {
             std::size_t c0, w, soff;
         };
+        struct Batch {
+            std::size_t c0, w, count, soff;
+        };
         std::vector<Part> gs(ng);
+        std::vector<Batch> bs;
         std::size_t stotal = 0, ptotal = 0;
 
         for (std::size_t g = 0; g < ng; ++g) {
@@ -820,7 +931,18 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
             gs[g].w = std::min(w, m - g * w);
             gs[g].soff = stotal;
             stotal += H * gs[g].w * gs[g].w;
-            ptotal = std::max(ptotal, H * gs[g].w * gs[g].w * kern::gram_plan(n, gs[g].w, sizeof(T), prods).groups);
+        }
+
+        if (full) {
+            bs.push_back({0, w, full, 0});
+        }
+
+        if (full < ng) {
+            bs.push_back({full * w, m - full * w, 1, gs[full].soff});
+        }
+
+        for (const Batch& b : bs) {
+            ptotal = std::max(ptotal, b.count * H * b.w * b.w * kern::gram_plan(n, b.w, sizeof(T), prods, b.count).groups);
         }
 
         if (!gbuf || gbuf->bytes < stotal * sizeof(T)) {
@@ -830,44 +952,48 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         const T one(1), zero(0);
         const int ni = static_cast<int>(n);
 
-        for (const Part& g : gs) {
-            const std::size_t ww = g.w * g.w;
-            D* out0 = static_cast<D*>(gbuf->p) + g.soff;
+        for (const Batch& b : bs) {
+            const std::size_t ww = b.w * b.w;
 
-            if (H * ww > 256 && n * g.w >= 4000000) {
-                const int wi = static_cast<int>(g.w);
+            if (H * ww > 256 && n * b.w >= 4000000) {
+                const int wi = static_cast<int>(b.w);
 
-                for (std::size_t h = 0; h < H; ++h) {
-                    const kern::Prod p = prods[h];
-                    const bool xl = p == kern::Prod::xty || p == kern::Prod::xhx || p == kern::Prod::xhy || p == kern::Prod::xtx;
-                    const bool xr = p == kern::Prod::xhx || p == kern::Prod::xtx;
-                    const bool cj = p == kern::Prod::xhx || p == kern::Prod::yhy || p == kern::Prod::xhy;
-                    const D* lg = ptr(xl ? x : y) + g.c0 * n, *rg = ptr(xr ? x : y) + g.c0 * n;
-                    cuda::check(cuda::Types<T>::gemm(ctx.blas(), cj ? CUBLAS_OP_C : CUBLAS_OP_T, CUBLAS_OP_N, wi, wi, ni,
-                                                     reinterpret_cast<const D*>(&one), lg, ni, rg, ni, reinterpret_cast<const D*>(&zero),
-                                                     out0 + h * ww, wi), "gemm");
-                    ++launches;
+                for (std::size_t q = 0; q < b.count; ++q) {
+                    const std::size_t c0 = b.c0 + q * b.w;
+                    D* out0 = static_cast<D*>(gbuf->p) + b.soff + q * H * ww;
+
+                    for (std::size_t h = 0; h < H; ++h) {
+                        const kern::Prod p = prods[h];
+                        const bool xl = p == kern::Prod::xty || p == kern::Prod::xhx || p == kern::Prod::xhy || p == kern::Prod::xtx;
+                        const bool xr = p == kern::Prod::xhx || p == kern::Prod::xtx;
+                        const bool cj = p == kern::Prod::xhx || p == kern::Prod::yhy || p == kern::Prod::xhy;
+                        const D* lg = ptr(xl ? x : y) + c0 * n, *rg = ptr(xr ? x : y) + c0 * n;
+                        cuda::check(cuda::Types<T>::gemm(ctx.blas(), cj ? CUBLAS_OP_C : CUBLAS_OP_T, CUBLAS_OP_N, wi, wi, ni,
+                                                         reinterpret_cast<const D*>(&one), lg, ni, rg, ni, reinterpret_cast<const D*>(&zero),
+                                                         out0 + h * ww, wi), "gemm");
+                        ++launches;
+                    }
                 }
 
                 continue;
             }
 
-            const kern::GramPlan gp = kern::gram_plan(n, g.w, sizeof(T), prods);
+            const kern::GramPlan gp = kern::gram_plan(n, b.w, sizeof(T), prods, b.count);
 
             if (!rbuf || rbuf->bytes < ptotal * sizeof(T)) {
                 rbuf = std::make_shared<cuda::Buffer>(ptotal * sizeof(T));
             }
 
-            // the partial sums of this group go to rbuf (stream order: the previous group's
+            // the partial sums of this batch go to rbuf (stream order: the previous batch's
             // reduction has read them before this kernel runs), the sums to gbuf
-            CUfunction k = ctx.kernel(cuda::prelude(cplx, single) + "#define MM " + std::to_string(g.w) + "\n" + gp.src);
-            unsigned long long nn = n, off = g.c0, zoff = 0, soff = g.soff;
+            CUfunction k = ctx.kernel(cuda::prelude(cplx, single) + "#define MM " + std::to_string(b.w) + "\n" + gp.src);
+            unsigned long long nn = n, off = b.c0, zoff = 0, soff = b.soff;
             void* xp = x.buf->p, *yp = y.buf->p, *pp = rbuf->p, *sp = gbuf->p;
             void* args[] = {&nn, &off, &xp, &yp, &pp, &zoff};
-            ctx.launch(k, gp.groups, args);
-            CUfunction kr = ctx.kernel(cuda::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
+            ctx.launch(k, b.count * gp.groups, args);
+            CUfunction kr = ctx.kernel(cuda::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts, b.count));
             void* rargs[] = {&pp, &sp, &zoff, &soff};
-            ctx.launch(kr, (gp.parts + 255) / 256, rargs);
+            ctx.launch(kr, (b.count * gp.parts + 255) / 256, rargs);
             launches += 2;
         }
 

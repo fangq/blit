@@ -567,6 +567,7 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
 
     ocl::Context& ctx;
     ocl::BufPtr xt;   ///< scratch: the row-major copy of a block for the sparse products
+    std::size_t xt_m = 0;
     const PrecondSetup<T>& P;
     std::size_t n = 0, m = 0;
     std::size_t gw = 0;                     // the width of independent column groups (0: one group)
@@ -663,58 +664,18 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
         }
 
         const bool i32 = csr.idx32 != nullptr;
-        const std::uint64_t avg = csr.rows ? (csr.nnz + csr.rows - 1) / csr.rows : 1;
-        std::size_t L = 1;
-
-        // as many items per row as the largest power of two not above the mean row length (up to 32)
-        while (L < 32 && 2 * L <= avg) {
-            L *= 2;
-        }
-
-        const std::size_t CB = std::min<std::size_t>(m, 32768 / (256 * sizeof(T)));
-        const std::string I = i32 ? "uint" : "ulong";
-        const std::string s = prelude() + "#define L " + std::to_string(L) + "\n#define CB " + std::to_string(CB) + "\n"
-                              "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
-                              "void blit_k(__global const " + I + "* ptr, __global const " + I + "* idx, __global const T* val,\n"
-                              "    __global const T* X, __global T* Y, const ulong rows) {\n"
-                              "  __local T part[256 * CB];\n"
-                              "  const uint lid = get_local_id(0), lane = lid % L, slot = lid / L;\n"
-                              "  for (ulong r0 = get_group_id(0) * (256 / L); r0 < rows; r0 += get_num_groups(0) * (256 / L)) {\n"
-                              "    const ulong r = r0 + slot;\n"
-                              "    const bool live = r < rows;\n"
-                              "    const ulong q0 = live ? (ulong)ptr[r] : 0, q1 = live ? (ulong)ptr[r + 1] : 0;\n"
-                              "    for (int c0 = 0; c0 < MM; c0 += CB) {\n"
-                              "      T acc[CB];\n"
-                              "      for (int c = 0; c < CB; ++c) acc[c] = ZERO;\n"
-                              "      for (ulong q = q0 + lane; q < q1; q += L) {\n"
-                              "        const T v = val[q];\n"
-                              "        __global const T* xj = X + (ulong)idx[q] * MM + c0;\n"
-                              "        for (int c = 0; c < CB; ++c) if (c0 + c < MM) acc[c] += MUL(v, xj[c]);\n"
-                              "      }\n"
-                              "      for (int c = 0; c < CB; ++c) part[c * 256 + lid] = acc[c];\n"
-                              "      barrier(CLK_LOCAL_MEM_FENCE);\n"
-                              "      for (uint w = L / 2; w > 0; w >>= 1) {\n"
-                              "        if (lane < w) for (int c = 0; c < CB; ++c) part[c * 256 + lid] += part[c * 256 + lid + w];\n"
-                              "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-                              "      }\n"
-                              "      if (live && lane == 0) for (int c = 0; c < CB; ++c) if (c0 + c < MM) Y[r + (ulong)(c0 + c) * rows] = part[c * 256 + lid];\n"
-                              "      barrier(CLK_LOCAL_MEM_FENCE);\n"
-                              "    }\n"
-                              "  }\n"
-                              "}\n";
+        const std::size_t L = kern::spmm_lanes(csr.nnz, csr.rows);
 
         // the block by rows (n x m, row-major), so that a row's m values share cache lines
-        if (!xt) {
+        if (!xt || xt_m != m) {
+            xt_m = m;
             xt = fresh().buf;
         }
 
-        cl_kernel_t kt = ctx.kernel(prelude() + "__kernel void blit_k(__global const T* X, __global T* Xt, const ulong n) {\n"
-                                    "  const ulong g = get_global_id(0); if (g >= n * MM) return;\n"
-                                    "  const ulong i = g / MM, c = g % MM;\n"
-                                    "  Xt[g] = X[i + c * n];\n}\n");
+        cl_kernel_t kt = ctx.kernel(prelude() + kern::transpose_src());
         args(kt) << x.buf->mem() << xt->mem() << cl_ulong(csr.rows);
         launch(kt, csr.rows * m, 256);
-        cl_kernel_t k = ctx.kernel(s);
+        cl_kernel_t k = ctx.kernel(prelude() + kern::spmm_src(L, m, sizeof(T), i32));
         args(k) << (i32 ? csr.ptr32 : csr.ptr) << (i32 ? csr.idx32 : csr.idx) << csr.val << xt->mem() << y.buf->mem()
                 << cl_ulong(csr.rows);
         const std::size_t rpg = 256 / L;
@@ -840,28 +801,7 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
     void comb_into(M& y, bool accumulate, std::initializer_list<std::pair<const M*, const Blk<T>*>> terms) {
         const std::size_t K = terms.size(), mm = m * m;
         std::vector<T> S(K * mm);
-        std::string body = prelude() + "#define GW " + std::to_string(group_width()) +
-                           "\n__kernel void blit_k(const ulong n, __global const T* S, __global T* Y";
-
-        for (std::size_t t = 0; t < K; ++t) {
-            body += ", __global const T* X" + std::to_string(t);
-        }
-
-        // one column group at a time (a group's result depends on its own columns only, so a
-        // result may still overwrite an input); fixed GW-long loops keep o in registers
-        body += ") {\n  const ulong i = get_global_id(0); if (i >= n) return;\n"
-                "  for (int g0 = 0; g0 < MM; g0 += GW) {\n    T o[GW];\n"
-                "    for (int c = 0; c < GW; ++c) o[c] = " +
-                std::string(accumulate ? "g0 + c < MM ? Y[i + (ulong)(g0 + c) * n] : ZERO" : "ZERO") + ";\n";
-
-        for (std::size_t t = 0; t < K; ++t) {
-            const std::string ts = std::to_string(t);
-            body += "    for (int j = 0; j < GW; ++j) if (g0 + j < MM) { const T x = X" + ts + "[i + (ulong)(g0 + j) * n];\n"
-                    "      for (int c = 0; c < GW; ++c) o[c] += MUL(x, S[" + std::to_string(t * mm) +
-                    " + g0 + j + min(g0 + c, MM - 1) * MM]); }\n";
-        }
-
-        body += "    for (int c = 0; c < GW; ++c) if (g0 + c < MM) Y[i + (ulong)(g0 + c) * n] = o[c];\n  }\n}\n";
+        const std::string body = prelude() + kern::comb_src(K, group_width(), accumulate);
         std::size_t t = 0;
 
         for (const auto& term : terms) {
@@ -918,16 +858,19 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
         }
 
         const ocl::BufPtr Sb = std::make_shared<ocl::Buffer>(ctx, stotal * sizeof(T));
+        const std::size_t full = m / w;
 
-        for (std::size_t g = 0; g < ng; ++g) {
-            const kern::GramPlan gp = kern::gram_plan(n, wg[g], sizeof(T), prods);
-            const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, gp.groups * gp.parts * sizeof(T));
+        // the column groups of full width in one launch, then the narrower last one
+        for (std::size_t g = 0; g < ng; g += (g == 0 && full ? full : 1)) {
+            const std::size_t count = g == 0 && full ? full : 1;
+            const kern::GramPlan gp = kern::gram_plan(n, wg[g], sizeof(T), prods, count);
+            const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, count * gp.groups * gp.parts * sizeof(T));
             cl_kernel_t k = ctx.kernel(ocl::prelude(cplx, single) + "#define MM " + std::to_string(wg[g]) + "\n" + gp.src);
             args(k) << cl_ulong(n) << cl_ulong(c0[g]) << x.buf << y.buf << Pb << cl_ulong(0);
-            launch(k, gp.groups * 256, 256);
-            cl_kernel_t kr = ctx.kernel(ocl::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
+            launch(k, count * gp.groups * 256, 256);
+            cl_kernel_t kr = ctx.kernel(ocl::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts, count));
             args(kr) << Pb << Sb << cl_ulong(0) << cl_ulong(soff[g]);
-            launch(kr, gp.parts, 256);
+            launch(kr, count * gp.parts, 256);
         }
 
         std::vector<T> ps(stotal);

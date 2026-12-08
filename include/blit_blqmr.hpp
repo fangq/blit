@@ -2071,11 +2071,13 @@ inline void prod_terms(Prod p, const std::string& a, const std::string& b, std::
     }
 }
 
-inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const std::vector<Prod>& prods) {
+inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const std::vector<Prod>& prods, std::size_t ncg = 1) {
     const std::size_t H = prods.size(), mm = m * m, parts = H * mm, R = std::max<std::size_t>(1, 256 / parts);
     const std::size_t K = parts <= 256 ? 1 : 2;   // 1: items per entry; 2: entries (tiles) per item
     const std::size_t ch = std::min<std::size_t>(256, 32768 / (2 * m * tsize));
-    const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), 224);
+    // work groups per column group: enough for the device, fewer when many groups share a launch
+    const std::size_t cap = std::max<std::size_t>(16, 896 / std::max<std::size_t>(ncg, 1));
+    const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), std::min<std::size_t>(cap, 224));
     bool bil = false;   // whether y is read
 
     for (Prod p : prods) {
@@ -2103,8 +2105,8 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const
                 "        " + std::string(h ? "else " : "") + (h + 1 < H ? "if (h == " + std::to_string(h) + ") " : "") + "{ " + set + " }\n";
     }
 
-    const std::string load = std::string("  const ulong G = get_num_groups(0);\n") +
-                             "  for (ulong c0 = get_group_id(0) * CH; c0 < n; c0 += G * CH) {\n"
+    const std::string load = std::string("  const ulong G = GR, gi = get_group_id(0) % GR;\n") +
+                             "  for (ulong c0 = gi * CH; c0 < n; c0 += G * CH) {\n"
                              "    const int rows = (int)min((ulong)CH, n - c0);\n"
                              "    for (int q = lid; q < rows * MM; q += 256) {\n"
                              "      const int r = q % rows, c = q / rows;\n"
@@ -2113,12 +2115,14 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const
                              "    }\n"
                              "    barrier(CLK_LOCAL_MEM_FENCE);\n";
     std::string body = "#define CH " + std::to_string(ch) + "\n#define R " + std::to_string(R) +
-                       "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) + "\n"
+                       "\n#define K " + std::to_string(K) + "\n#define PARTS " + std::to_string(parts) +
+                       "\n#define GR " + std::to_string(groups) + "UL\n"
                        "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
                        "void blit_k(const ulong n, const ulong off, __global const T* X, __global const T* Y, __global T* P,\n"
                        "            const ulong poff) {\n"
                        "  __local T xs[CH * MM], ys[CH * MM];\n"
-                       "  X += off * n; Y += off * n; P += poff;\n";
+                       "  const ulong cg = get_group_id(0) / GR;   // the column group (GR work groups each)\n"
+                       "  X += (off + cg * MM) * n; Y += (off + cg * MM) * n; P += poff + cg * GR * PARTS;\n";
 
     if (K == 1) {
         body += "  __local T sh[256];\n"
@@ -2135,7 +2139,7 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const
                 "  if (sub == 0 && e < PARTS) {\n"
                 "    T t = ZERO;\n"
                 "    for (int k = 0; k < R; ++k) t += sh[lid + k];\n"
-                "    P[get_group_id(0) * PARTS + e] = t;\n"
+                "    P[gi * PARTS + e] = t;\n"
                 "  }\n"
                 "}\n";
     } else {
@@ -2164,7 +2168,7 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const
                 "  }\n"
                 "  if (live) for (int i = 0; i < TL; ++i) for (int j = 0; j < TL; ++j) {\n"
                 "    const int a = a0 + i, b = b0 + j;\n"
-                "    if (a < MM && b < MM) P[get_group_id(0) * PARTS + h * MM * MM + a + b * MM] = acc[i][j];\n"
+                "    if (a < MM && b < MM) P[gi * PARTS + h * MM * MM + a + b * MM] = acc[i][j];\n"
                 "  }\n"
                 "}\n";
     }
@@ -2188,19 +2192,107 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
 }
 
 /**
- * @brief The second stage of the Gram product: S[e] = sum over the groups of P[q * parts + e],
- * one work item per entry, added in group order (the same order as a host sum, so the
+ * @brief The second stage of the Gram product: S[e] = sum over the work groups of P[q * parts + e],
+ * one work item per entry (of each of ncg column groups, one after another), added in work-group order (the same order as a host sum, so the
  * result does not depend on where it is added); only the parts sums then leave the device
  */
-inline std::string gram_reduce_src(std::size_t groups, std::size_t parts) {
+inline std::string gram_reduce_src(std::size_t groups, std::size_t parts, std::size_t ncg = 1) {
+    const std::string G = std::to_string(groups) + "UL", Pn = std::to_string(parts) + "UL";
     return "__kernel void blit_k(__global const T* P, __global T* S, const ulong poff, const ulong soff) {\n"
-           "  const ulong e = get_global_id(0);\n"
-           "  P += poff; S += soff;\n"
-           "  if (e >= " + std::to_string(parts) + "UL) return;\n"
+           "  const ulong g = get_global_id(0), e = g % " + Pn + ";\n"
+           "  if (g >= " + std::to_string(ncg * parts) + "UL) return;\n"
+           "  P += poff + (g / " + Pn + ") * " + G + " * " + Pn + "; S += soff;\n"
            "  T s = ZERO;\n"
-           "  for (ulong q = 0; q < " + std::to_string(groups) + "UL; ++q) s += P[q * " + std::to_string(parts) + "UL + e];\n"
-           "  S[e] = s;\n"
+           "  for (ulong q = 0; q < " + G + "; ++q) s += P[q * " + Pn + " + e];\n"
+           "  S[g] = s;\n"
            "}\n";
+}
+
+/** @brief Xt (n x MM, row-major) = X (n x MM, column-major), one work item per entry */
+inline std::string transpose_src() {
+    return "__kernel void blit_k(__global const T* X, __global T* Xt, const ulong n) {\n"
+           "  const ulong g = get_global_id(0); if (g >= n * MM) return;\n"
+           "  const ulong i = g / MM, c = g % MM;\n"
+           "  Xt[g] = X[i + c * n];\n}\n";
+}
+
+/** @brief The items per row of the sparse product: the largest power of two up to the mean row length, at most 32 */
+inline std::size_t spmm_lanes(std::size_t nnz, std::size_t rows) {
+    const std::size_t avg = rows ? (nnz + rows - 1) / rows : 1;
+    std::size_t L = 1;
+
+    while (L < 32 && 2 * L <= avg) {
+        L *= 2;
+    }
+
+    return L;
+}
+
+/**
+ * @brief Y (column-major) = A X for compressed rows A and a row-major X (transpose_src), 256
+ * items per group: L items share a row (coalesced loads of its values and column indices)
+ * and each accumulates a chunk of CB columns, so A is read once per chunk rather than once
+ * per column; the L partial sums are added in local memory
+ */
+inline std::string spmm_src(std::size_t L, std::size_t m, std::size_t tsize, bool i32) {
+    const std::size_t CB = std::min<std::size_t>(m, 32768 / (256 * tsize));
+    const std::string I = i32 ? "uint" : "ulong";
+    return "#define L " + std::to_string(L) + "\n#define CB " + std::to_string(CB) + "\n"
+           "__kernel __attribute__((reqd_work_group_size(256, 1, 1)))\n"
+           "void blit_k(__global const " + I + "* ptr, __global const " + I + "* idx, __global const T* val,\n"
+           "    __global const T* X, __global T* Y, const ulong rows) {\n"
+           "  __local T part[256 * CB];\n"
+           "  const uint lid = get_local_id(0), lane = lid % L, slot = lid / L;\n"
+           "  for (ulong r0 = get_group_id(0) * (256 / L); r0 < rows; r0 += get_num_groups(0) * (256 / L)) {\n"
+           "    const ulong r = r0 + slot;\n"
+           "    const bool live = r < rows;\n"
+           "    const ulong q0 = live ? (ulong)ptr[r] : 0, q1 = live ? (ulong)ptr[r + 1] : 0;\n"
+           "    for (int c0 = 0; c0 < MM; c0 += CB) {\n"
+           "      T acc[CB];\n"
+           "      for (int c = 0; c < CB; ++c) acc[c] = ZERO;\n"
+           "      for (ulong q = q0 + lane; q < q1; q += L) {\n"
+           "        const T v = val[q];\n"
+           "        __global const T* xj = X + (ulong)idx[q] * MM + c0;\n"
+           "        for (int c = 0; c < CB; ++c) if (c0 + c < MM) acc[c] += MUL(v, xj[c]);\n"
+           "      }\n"
+           "      for (int c = 0; c < CB; ++c) part[c * 256 + lid] = acc[c];\n"
+           "      barrier(CLK_LOCAL_MEM_FENCE);\n"
+           "      for (uint w = L / 2; w > 0; w >>= 1) {\n"
+           "        if (lane < w) for (int c = 0; c < CB; ++c) part[c * 256 + lid] += part[c * 256 + lid + w];\n"
+           "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+           "      }\n"
+           "      if (live && lane == 0) for (int c = 0; c < CB; ++c) if (c0 + c < MM) Y[r + (ulong)(c0 + c) * rows] = part[c * 256 + lid];\n"
+           "      barrier(CLK_LOCAL_MEM_FENCE);\n"
+           "    }\n"
+           "  }\n"
+           "}\n";
+}
+
+/**
+ * @brief y = [y +] sum of x_t s_t (K terms, the m x m s_t one after another in S), one work
+ * item per row. With column groups of width gw (block-diagonal s_t) a column takes terms
+ * from its own group only; one group at a time, so a result may overwrite an input, and
+ * fixed gw-long loops keep the group's results in registers
+ */
+inline std::string comb_src(std::size_t K, std::size_t gw, bool accumulate) {
+    std::string body = "#define GW " + std::to_string(gw) + "\n__kernel void blit_k(const ulong n, __global const T* S, __global T* Y";
+
+    for (std::size_t t = 0; t < K; ++t) {
+        body += ", __global const T* X" + std::to_string(t);
+    }
+
+    body += ") {\n  const ulong i = get_global_id(0); if (i >= n) return;\n"
+            "  for (int g0 = 0; g0 < MM; g0 += GW) {\n    T o[GW];\n"
+            "    for (int c = 0; c < GW; ++c) o[c] = " +
+            std::string(accumulate ? "g0 + c < MM ? Y[i + (ulong)(g0 + c) * n] : ZERO" : "ZERO") + ";\n";
+
+    for (std::size_t t = 0; t < K; ++t) {
+        body += "    for (int j = 0; j < GW; ++j) if (g0 + j < MM) { const T x = X" + std::to_string(t) + "[i + (ulong)(g0 + j) * n];\n"
+                "      for (int c = 0; c < GW; ++c) o[c] += MUL(x, S[" + std::to_string(t) +
+                " * MM * MM + g0 + j + min(g0 + c, MM - 1) * MM]); }\n";
+    }
+
+    return body + "    for (int c = 0; c < GW; ++c) if (g0 + c < MM) Y[i + (ulong)(g0 + c) * n] = o[c];\n  }\n}\n";
 }
 
 } // namespace kern
