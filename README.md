@@ -842,6 +842,14 @@ go through `dgemm`/`zgemm`, `dgemv` and `dger`/`zgeru` instead. With 50 right-ha
 FEM matrix (one thread), a solve took 3.4 s at `-O2 -fopenmp`, 2.2 s with `-O3 -march=native` or with
 OpenBLAS, against 4.0 s for `matlab/blqmr.m`.
 
+Between its short parallel regions the host solver runs serial steps (ILU triangular solves,
+Gram-Schmidt), so with GCC's default OpenMP wait policy the idle threads spin on the cores, or the
+hyperthread siblings, that the working thread needs. Run with `OMP_WAIT_POLICY=passive`: on a 16-thread
+CPU it was 10-30% faster on an idle machine, and when another process kept one core busy, a solve
+with 16 threads took 1.0 s instead of 39 s (each barrier otherwise waits a scheduler time slice for
+the thread that shares the busy core). The variable is read when the OpenMP runtime loads, so it has
+to be set before the program starts.
+
 On an NVIDIA TITAN V (complex symmetric FEM-like systems, tolerance 1e-8), the device solves
 were 3-25x faster than one CPU thread and 2-13x faster than 16 threads, e.g. a 7-point 3D
 Laplacian with a complex shift (10^6 unknowns, 4 right-hand sides): 18.4 s (1 thread),

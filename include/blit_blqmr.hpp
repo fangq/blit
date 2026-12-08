@@ -1025,16 +1025,22 @@ Blk<T> inv_safe(const Blk<T>& a) {
 /*  Sparse kernels on the host                                               */
 /*===========================================================================*/
 
-/** @brief Y = A X, A in compressed rows (a fixed summation order per row), X: n x m */
+/**
+ * @brief Y = A X, A in compressed rows (a fixed summation order per row), X: n x m. One parallel
+ * region for all columns, without a barrier between them (each column split by rows)
+ */
 template<class T>
 void csr_mul(const CsrMatrix<T>& A, const T* X, T* Y, std::size_t m) {
     const std::int64_t n = static_cast<std::int64_t>(A.n);
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
 
     for (std::size_t c = 0; c < m; ++c) {
         const T* x = X + c * A.n;
         T* y = Y + c * A.n;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp for schedule(static) nowait
 #endif
 
         for (std::int64_t r = 0; r < n; ++r) {
@@ -1118,12 +1124,15 @@ struct Operator {
         }
 
         const std::int64_t nn = static_cast<std::int64_t>(n);
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
 
         for (std::size_t c = 0; c < m; ++c) {
             const T* x = X + c * n;
             T* y = Y + c * n;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static)
+            #pragma omp for schedule(static) nowait
 #endif
 
             for (std::int64_t r = 0; r < nn; ++r) {
