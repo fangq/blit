@@ -113,6 +113,13 @@ struct Api {
     cl_int (BLIT_CL_CALL* ReleaseContext)(cl_context) = nullptr;
 
     /** @brief Open the ICD loader and resolve the entry points; false if anything is missing */
+    /** @brief f = the symbol p (ok stays true while every symbol is found) */
+    template<class F>
+    static void put(F& f, void* p, bool& ok) {
+        ok = ok && p;
+        std::memcpy(&f, &p, sizeof(p));
+    }
+
     bool load() {
 #if defined(_WIN32)
         void* lib = reinterpret_cast<void*>(LoadLibraryA("OpenCL.dll"));
@@ -136,32 +143,27 @@ struct Api {
         }
 
         bool ok = true;
-        auto get = [&](auto & f, const char* name) {
-            void* p = sym(name);
-            ok = ok && p;
-            std::memcpy(&f, &p, sizeof(p));
-        };
-        get(GetPlatformIDs, "clGetPlatformIDs");
-        get(GetPlatformInfo, "clGetPlatformInfo");
-        get(GetDeviceIDs, "clGetDeviceIDs");
-        get(GetDeviceInfo, "clGetDeviceInfo");
-        get(CreateContext, "clCreateContext");
-        get(CreateCommandQueue, "clCreateCommandQueue");
-        get(CreateBuffer, "clCreateBuffer");
-        get(EnqueueReadBuffer, "clEnqueueReadBuffer");
-        get(EnqueueWriteBuffer, "clEnqueueWriteBuffer");
-        get(CreateProgramWithSource, "clCreateProgramWithSource");
-        get(BuildProgram, "clBuildProgram");
-        get(GetProgramBuildInfo, "clGetProgramBuildInfo");
-        get(CreateKernel, "clCreateKernel");
-        get(SetKernelArg, "clSetKernelArg");
-        get(EnqueueNDRangeKernel, "clEnqueueNDRangeKernel");
-        get(Finish, "clFinish");
-        get(ReleaseMemObject, "clReleaseMemObject");
-        get(ReleaseKernel, "clReleaseKernel");
-        get(ReleaseProgram, "clReleaseProgram");
-        get(ReleaseCommandQueue, "clReleaseCommandQueue");
-        get(ReleaseContext, "clReleaseContext");
+        put(GetPlatformIDs, sym("clGetPlatformIDs"), ok);
+        put(GetPlatformInfo, sym("clGetPlatformInfo"), ok);
+        put(GetDeviceIDs, sym("clGetDeviceIDs"), ok);
+        put(GetDeviceInfo, sym("clGetDeviceInfo"), ok);
+        put(CreateContext, sym("clCreateContext"), ok);
+        put(CreateCommandQueue, sym("clCreateCommandQueue"), ok);
+        put(CreateBuffer, sym("clCreateBuffer"), ok);
+        put(EnqueueReadBuffer, sym("clEnqueueReadBuffer"), ok);
+        put(EnqueueWriteBuffer, sym("clEnqueueWriteBuffer"), ok);
+        put(CreateProgramWithSource, sym("clCreateProgramWithSource"), ok);
+        put(BuildProgram, sym("clBuildProgram"), ok);
+        put(GetProgramBuildInfo, sym("clGetProgramBuildInfo"), ok);
+        put(CreateKernel, sym("clCreateKernel"), ok);
+        put(SetKernelArg, sym("clSetKernelArg"), ok);
+        put(EnqueueNDRangeKernel, sym("clEnqueueNDRangeKernel"), ok);
+        put(Finish, sym("clFinish"), ok);
+        put(ReleaseMemObject, sym("clReleaseMemObject"), ok);
+        put(ReleaseKernel, sym("clReleaseKernel"), ok);
+        put(ReleaseProgram, sym("clReleaseProgram"), ok);
+        put(ReleaseCommandQueue, sym("clReleaseCommandQueue"), ok);
+        put(ReleaseContext, sym("clReleaseContext"), ok);
         return ok;
     }
 };
@@ -405,6 +407,8 @@ struct Args {
     const Api& api;
     cl_kernel k;
     cl_uint slot = 0;
+
+    Args(const Api& a, cl_kernel kernel) : api(a), k(kernel) {}
 
     Args& operator<<(cl_mem m) {
         check(api.SetKernelArg(k, slot++, sizeof(cl_mem), &m), "clSetKernelArg");

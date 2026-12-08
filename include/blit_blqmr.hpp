@@ -134,6 +134,11 @@ struct SparseMatrix {
     const T* val = nullptr;
     Storage storage = Storage::CSC;
     int base = 0;
+
+    SparseMatrix() {}
+    // (a constructor: C++11 has no aggregate initialization of a struct with member defaults)
+    SparseMatrix(std::size_t n_, const I* ptr_, const I* idx_, const T* val_, Storage storage_ = Storage::CSC, int base_ = 0)
+        : n(n_), ptr(ptr_), idx(idx_), val(val_), storage(storage_), base(base_) {}
 };
 
 /** @brief A compressed-column matrix view (alias of SparseMatrix with Storage::CSC) */
