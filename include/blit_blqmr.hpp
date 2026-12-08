@@ -1245,6 +1245,14 @@ struct HostOps {
         detail::qqr_groups(a, q, r, gw);
     }
 
+    /** @brief alpha = v.' av, av -= v alpha, av = q r (eqs 41-43) */
+    void lanczos_qr(const M& v, M& av, Blk<T>& alpha, M& q, Blk<T>& r) {
+        alpha = tdot(v, av);
+        const Blk<T> na = neg(alpha);
+        acc(av, {{&v, &na}});
+        qqr(av, q, r);
+    }
+
     std::vector<double> colnorms(const M& x) {
         std::vector<double> o(x.c);
 
@@ -1495,13 +1503,8 @@ Result<T> solve(Ops& ops, const Blk<T>& Bh, const Blk<T>& x0h, bool x0_zero, dou
             ops.acc(av, {{&v[t3n], &nb}});
         }
 
-        const Blk<T> alpha = ops.tdot(v[t3], av);   // eq (41)
-        {
-            const Blk<T> na = neg(alpha);
-            ops.acc(av, {{&v[t3], &na}});           // eq (42)
-        }
-
-        ops.qqr(av, Q, R);          // eq (43)
+        Blk<T> alpha;
+        ops.lanczos_qr(v[t3], av, alpha, Q, R);    // eqs (41)-(43)
         v[t3p] = Q;
         beta[t3p] = R;
         omega[t3p] = diag_of(ops.colnorms(Q));     // eq (44)
@@ -2048,13 +2051,58 @@ struct GramPlan {
     std::string src;
 };
 
-inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool bil, bool herm) {
-    const std::size_t mm = m * m, parts = herm ? 2 * mm : mm, R = std::max<std::size_t>(1, 256 / parts);
+/**
+ * @brief The products a Gram kernel forms, each m x m, stored one after another: x.' y,
+ * x' x, y.' y, y' y, x' y, x.' x
+ */
+enum class Prod { xty, xhx, yty, yhy, xhy, xtx };
+
+/** @brief The operand expressions of a product (u: the left, conjugated if needed; w: the right) */
+inline void prod_terms(Prod p, const std::string& a, const std::string& b, std::string& u, std::string& w) {
+    const std::string xa = "xs[r + " + a + " * CH]", ya = "ys[r + " + a + " * CH]";
+    const std::string xb = "xs[r + " + b + " * CH]", yb = "ys[r + " + b + " * CH]";
+    switch (p) {
+        case Prod::xty: u = xa; w = yb; break;
+        case Prod::xhx: u = "CONJ(" + xa + ")"; w = xb; break;
+        case Prod::yty: u = ya; w = yb; break;
+        case Prod::yhy: u = "CONJ(" + ya + ")"; w = yb; break;
+        case Prod::xhy: u = "CONJ(" + xa + ")"; w = yb; break;
+        case Prod::xtx: u = xa; w = xb; break;
+    }
+}
+
+inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, const std::vector<Prod>& prods) {
+    const std::size_t H = prods.size(), mm = m * m, parts = H * mm, R = std::max<std::size_t>(1, 256 / parts);
     const std::size_t K = parts <= 256 ? 1 : 2;   // 1: items per entry; 2: entries (tiles) per item
     const std::size_t ch = std::min<std::size_t>(256, 32768 / (2 * m * tsize));
     const std::size_t groups = std::min<std::size_t>(std::max<std::size_t>((n + ch - 1) / ch, 1), 224);
-    const std::string term = herm ? "e < MM * MM ? MUL(xs[r + a * CH], ys[r + b * CH]) : MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])" :
-                             bil ? "MUL(xs[r + a * CH], ys[r + b * CH])" : "MUL(CONJ(xs[r + a * CH]), xs[r + b * CH])";
+    bool bil = false;   // whether y is read
+
+    for (Prod p : prods) {
+        bil = bil || p == Prod::xty || p == Prod::yty || p == Prod::yhy || p == Prod::xhy;
+    }
+
+    // entry e of the K == 1 kernel: product e / (MM * MM), row a, column b
+    std::string term;
+
+    for (std::size_t h = H; h-- > 0;) {
+        std::string u, w;
+        prod_terms(prods[h], "a", "b", u, w);
+        const std::string t = "MUL(" + u + ", " + w + ")";
+        term = h + 1 == H ? t : "e < " + std::string(h ? std::to_string(h + 1) + " * " : "") + "MM * MM ? " + t + " : " + term;
+    }
+
+    // the operands of a tile item of product h (K == 2)
+    std::string tile;
+
+    for (std::size_t h = 0; h < H; ++h) {
+        std::string u, w;
+        prod_terms(prods[h], "a", "b", u, w);
+        const std::string set = "u[i] = " + u + "; w[i] = " + w + ";";
+        tile += H == 1 ? "        " + set + "\n" :
+                "        " + std::string(h ? "else " : "") + (h + 1 < H ? "if (h == " + std::to_string(h) + ") " : "") + "{ " + set + " }\n";
+    }
+
     const std::string load = std::string("  const ulong G = get_num_groups(0);\n") +
                              "  for (ulong c0 = get_group_id(0) * CH; c0 < n; c0 += G * CH) {\n"
                              "    const int rows = (int)min((ulong)CH, n - c0);\n"
@@ -2092,8 +2140,7 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
                 "}\n";
     } else {
         // more entries than items: each item forms a TL x TL tile of one of the H result
-        // matrices (x.' y or x' x, and x' x with herm), reusing every value it loads TL times
-        const std::size_t H = herm ? 2 : 1;
+        // matrices, reusing every value it loads TL times
         std::size_t tl = 1;
 
         while (H * ((m + tl - 1) / tl) * ((m + tl - 1) / tl) > 256) {
@@ -2109,11 +2156,7 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
                 "    if (live) for (int r = 0; r < rows; ++r) {\n"
                 "      T u[TL], w[TL];\n"
                 "      for (int i = 0; i < TL; ++i) {\n"
-                "        const int a = a0 + i < MM ? a0 + i : MM - 1, b = b0 + i < MM ? b0 + i : MM - 1;\n" +
-                std::string(herm ? "        u[i] = h == 0 ? xs[r + a * CH] : CONJ(xs[r + a * CH]);\n"
-                            "        w[i] = h == 0 ? ys[r + b * CH] : xs[r + b * CH];\n" :
-                            bil ? "        u[i] = xs[r + a * CH];\n        w[i] = ys[r + b * CH];\n" :
-                            "        u[i] = CONJ(xs[r + a * CH]);\n        w[i] = xs[r + b * CH];\n") +
+                "        const int a = a0 + i < MM ? a0 + i : MM - 1, b = b0 + i < MM ? b0 + i : MM - 1;\n" + tile +
                 "      }\n"
                 "      for (int i = 0; i < TL; ++i) for (int j = 0; j < TL; ++j) acc[i][j] += MUL(u[i], w[j]);\n"
                 "    }\n"
@@ -2131,6 +2174,17 @@ inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool 
     gp.groups = groups;
     gp.src = body;
     return gp;
+}
+
+/** @brief x.' y (bil) or x' x, and with herm x' x after it */
+inline GramPlan gram_plan(std::size_t n, std::size_t m, std::size_t tsize, bool bil, bool herm) {
+    std::vector<Prod> p(1, bil ? Prod::xty : Prod::xhx);
+
+    if (herm) {
+        p.push_back(Prod::xhx);
+    }
+
+    return gram_plan(n, m, tsize, p);
 }
 
 /**
@@ -2300,7 +2354,89 @@ struct GpuOpsBase {
 
     /** @brief The quasi-QR by CholeskyQR2 in the bilinear form, or on the host when ill-conditioned */
     void qqr(const M& a, M& q, Blk<T>& r) {
-        Blk<T> G, R1, W1, R2, W2;
+        qqr_from(a, self().gram(a, a, true), q, r, nullptr);
+    }
+
+    /**
+     * @brief One block Lanczos step and its quasi-QR: alpha = v.' av, av -= v alpha, then
+     * av = q r (eqs 41-43). One reduction gives alpha and the first Cholesky QR pass's
+     * Gram matrix, (av - v alpha).' (av - v alpha) = av.' av - 2 alpha.' alpha +
+     * alpha.' (v.' v) alpha; the second pass then restores what the subtraction
+     * cancelled. Columns in groups of one need no second pass unless the subtraction
+     * cancelled more than a few digits; their v.' v is then formed too, so that an error
+     * in v's normalization does not carry over to the next step (with a second pass,
+     * v.' v = I to rounding)
+     */
+    void lanczos_qr(const M& v, M& av, Blk<T>& alpha, M& q, Blk<T>& r) {
+        const std::size_t m = self().m, w = self().gw && self().gw < m ? self().gw : m;
+        const bool one = w == 1, cx = is_cplx<T>::value;
+        std::vector<kern::Prod> p = {kern::Prod::xty, kern::Prod::yty};
+        Blk<T> AA, VT, YH, VH, VV;
+        std::vector<Blk<T>*> out = {&alpha, &AA};
+
+        if (one) {
+            p.push_back(kern::Prod::xtx);
+            out.push_back(&VT);
+        }
+
+        if (one && cx) {
+            // for the column norms of av - v alpha (eq. 44)
+            p.insert(p.end(), {kern::Prod::yhy, kern::Prod::xhy, kern::Prod::xhx});
+            out.insert(out.end(), {&YH, &VH, &VV});
+        }
+
+        self().gram_multi(v, av, p, out);
+        {
+            const Blk<T> na = neg(alpha);
+            acc(av, {{&v, &na}});
+        }
+        const Blk<T> at = tr(alpha), aa = mul(at, alpha), ava = one ? mul(at, mul(VT, alpha)) : aa;
+        Blk<T> G = AA;
+
+        for (std::size_t i = 0; i < G.a.size(); ++i) {
+            G.a[i] = (AA.a[i] - aa.a[i]) - (aa.a[i] - ava.a[i]);
+        }
+
+        if (!one) {
+            qqr_from(av, G, q, r, nullptr);
+            return;
+        }
+
+        // the squared norms of the columns of av, and the digits the subtraction cancelled
+        std::vector<double> hn(m);
+        bool keep = true;
+
+        for (std::size_t k = 0; k < m; ++k) {
+            const double g = std::abs(G(k, k));
+            double h = static_cast<double>(std::real(G(k, k))), full = std::abs(AA(k, k));
+
+            if (cx) {
+                const T a = alpha(k, k);
+                h = static_cast<double>(std::real(YH(k, k)) - 2 * std::real(conj_of(a) * VH(k, k)) + mag2(a) * std::real(VV(k, k)));
+                full = static_cast<double>(std::real(YH(k, k)));
+            }
+
+            hn[k] = std::max(0.0, h);
+
+            if (full > 0 && !(full <= one_pass_loss() * g)) {
+                keep = false;
+            }
+        }
+
+        qqr_from(av, G, q, r, keep ? &hn : nullptr);
+    }
+
+    /** @brief The largest loss (|a|^2 / |a.' a|) at which a one-column group keeps its first pass */
+    static double one_pass_loss() {
+        return sizeof(typename real_of<T>::type) == 4 ? 10.0 : 1e3;
+    }
+
+    /**
+     * @brief The quasi-QR of a from its quasi Gram matrix G (CholeskyQR2); with hn (the squared
+     * column norms of a; groups of one column only) the first pass is the result
+     */
+    void qqr_from(const M& a, const Blk<T>& G, M& q, Blk<T>& r, const std::vector<double>* hn) {
+        Blk<T> R1, W1, R2, W2;
         std::vector<bool> d1, d2;
         auto on_host = [&]() {
             Blk<T> qh;
@@ -2308,7 +2444,6 @@ struct GpuOpsBase {
             q = self().upload(qh);
             ++self().host_qr;
         };
-        G = self().gram(a, a, true);
 
         if (!quasi_chol(G, self().m, R1, W1, d1)) {
             on_host();
@@ -2316,9 +2451,25 @@ struct GpuOpsBase {
         }
 
         const M q1 = comb({{&a, &W1}});
+
+        if (hn) {
+            q = q1;
+            r = R1;
+            self().qnorm.assign(self().m, 0.0);
+
+            for (std::size_t k = 0; k < self().m; ++k) {
+                if (!d1[k]) {
+                    self().qnorm[k] = std::sqrt((*hn)[k]) / std::abs(R1(k, k));
+                }
+            }
+
+            self().qnorm_of = q.buf;
+            return;
+        }
+
         const bool both = D::herm_in_gram(self().gw && self().gw < self().m ? self().gw : self().m);
         Blk<T> H;
-        G = self().gram(q1, q1, true, both ? &H : nullptr);
+        const Blk<T> G2 = self().gram(q1, q1, true, both ? &H : nullptr);
 
         // the first pass is good enough when q1 is nearly orthonormal in the bilinear form
         // (the second pass then gives full accuracy); otherwise the host's Gram-Schmidt
@@ -2327,12 +2478,12 @@ struct GpuOpsBase {
         for (std::size_t j = 0; j < self().m; ++j) {
             for (std::size_t i = 0; i < self().m; ++i) {
                 if (!d1[i] && !d1[j]) {
-                    dev = std::max(dev, static_cast<double>(std::abs(G(i, j) - (i == j ? T(1) : T(0)))));
+                    dev = std::max(dev, static_cast<double>(std::abs(G2(i, j) - (i == j ? T(1) : T(0)))));
                 }
             }
         }
 
-        if (!(dev < 100 * chol_loss_of<T>()) || !quasi_chol(G, self().m, R2, W2, d2)) {
+        if (!(dev < 100 * chol_loss_of<T>()) || !quasi_chol(G2, self().m, R2, W2, d2)) {
             on_host();
             return;
         }

@@ -891,7 +891,22 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
      * a fixed order; all column groups' sums come back in one read
      */
     Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
-        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = herm ? 2 : 1;
+        std::vector<kern::Prod> p(1, bil ? kern::Prod::xty : kern::Prod::xhx);
+        Blk<T> r;
+        std::vector<Blk<T>*> out(1, &r);
+
+        if (herm) {
+            p.push_back(kern::Prod::xhx);
+            out.push_back(herm);
+        }
+
+        gram_multi(x, bil ? y : x, p, out);
+        return r;
+    }
+
+    /** @brief Several products of x and y (kern::Prod), m x m each, from one pass and one read */
+    void gram_multi(const M& x, const M& y, const std::vector<kern::Prod>& prods, const std::vector<Blk<T>*>& out) {
+        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = prods.size();
         std::vector<std::size_t> c0(ng), wg(ng), soff(ng);
         std::size_t stotal = 0;
 
@@ -905,10 +920,10 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
         const ocl::BufPtr Sb = std::make_shared<ocl::Buffer>(ctx, stotal * sizeof(T));
 
         for (std::size_t g = 0; g < ng; ++g) {
-            const kern::GramPlan gp = kern::gram_plan(n, wg[g], sizeof(T), bil, herm != nullptr);
+            const kern::GramPlan gp = kern::gram_plan(n, wg[g], sizeof(T), prods);
             const ocl::BufPtr Pb = std::make_shared<ocl::Buffer>(ctx, gp.groups * gp.parts * sizeof(T));
             cl_kernel_t k = ctx.kernel(ocl::prelude(cplx, single) + "#define MM " + std::to_string(wg[g]) + "\n" + gp.src);
-            args(k) << cl_ulong(n) << cl_ulong(c0[g]) << x.buf << (bil ? y.buf : x.buf) << Pb << cl_ulong(0);
+            args(k) << cl_ulong(n) << cl_ulong(c0[g]) << x.buf << y.buf << Pb << cl_ulong(0);
             launch(k, gp.groups * 256, 256);
             cl_kernel_t kr = ctx.kernel(ocl::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
             args(kr) << Pb << Sb << cl_ulong(0) << cl_ulong(soff[g]);
@@ -918,27 +933,22 @@ struct DevOps : GpuOpsBase<DevOps<T>, T, OclBlock> {
         std::vector<T> ps(stotal);
         Sb->download(ps.data(), ps.size() * sizeof(T));
         ++syncs;
-        Blk<T> r(m, m);
 
-        if (herm) {
-            *herm = Blk<T>(m, m);
+        for (std::size_t h = 0; h < H; ++h) {
+            *out[h] = Blk<T>(m, m);
         }
 
         for (std::size_t g = 0; g < ng; ++g) {
             const std::size_t ww = wg[g] * wg[g];
 
-            for (std::size_t j = 0; j < wg[g]; ++j) {
-                for (std::size_t i = 0; i < wg[g]; ++i) {
-                    r(c0[g] + i, c0[g] + j) = ps[soff[g] + i + j * wg[g]];
-
-                    if (herm) {
-                        (*herm)(c0[g] + i, c0[g] + j) = ps[soff[g] + ww + i + j * wg[g]];
+            for (std::size_t h = 0; h < H; ++h) {
+                for (std::size_t j = 0; j < wg[g]; ++j) {
+                    for (std::size_t i = 0; i < wg[g]; ++i) {
+                        (*out[h])(c0[g] + i, c0[g] + j) = ps[soff[g] + h * ww + i + j * wg[g]];
                     }
                 }
             }
         }
-
-        return r;
     }
 
 };

@@ -793,7 +793,22 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
      * all groups' sums come back in one copy
      */
     Blk<T> gram(const M& x, const M& y, bool bil, Blk<T>* herm = nullptr) {
-        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = herm ? 2 : 1;
+        std::vector<kern::Prod> p(1, bil ? kern::Prod::xty : kern::Prod::xhx);
+        Blk<T> r;
+        std::vector<Blk<T>*> out(1, &r);
+
+        if (herm) {
+            p.push_back(kern::Prod::xhx);
+            out.push_back(herm);
+        }
+
+        gram_multi(x, bil ? y : x, p, out);
+        return r;
+    }
+
+    /** @brief Several products of x and y (kern::Prod), m x m each, from one pass and one copy */
+    void gram_multi(const M& x, const M& y, const std::vector<kern::Prod>& prods, const std::vector<Blk<T>*>& out) {
+        const std::size_t w = group_width(), ng = (m + w - 1) / w, H = prods.size();
         struct Part {
             std::size_t c0, w, soff;
         };
@@ -805,8 +820,7 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
             gs[g].w = std::min(w, m - g * w);
             gs[g].soff = stotal;
             stotal += H * gs[g].w * gs[g].w;
-            const kern::GramPlan gp = kern::gram_plan(n, gs[g].w, sizeof(T), bil, herm != nullptr);
-            ptotal = std::max(ptotal, gp.groups * gp.parts);
+            ptotal = std::max(ptotal, H * gs[g].w * gs[g].w * kern::gram_plan(n, gs[g].w, sizeof(T), prods).groups);
         }
 
         if (!gbuf || gbuf->bytes < stotal * sizeof(T)) {
@@ -818,26 +832,27 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
 
         for (const Part& g : gs) {
             const std::size_t ww = g.w * g.w;
-            D* out = static_cast<D*>(gbuf->p) + g.soff;
-            const D* xg = ptr(x) + g.c0 * n, *yg = ptr(bil ? y : x) + g.c0 * n;
+            D* out0 = static_cast<D*>(gbuf->p) + g.soff;
 
             if (H * ww > 256 && n * g.w >= 4000000) {
                 const int wi = static_cast<int>(g.w);
-                cuda::check(cuda::Types<T>::gemm(ctx.blas(), bil ? CUBLAS_OP_T : CUBLAS_OP_C, CUBLAS_OP_N, wi, wi, ni,
-                                                 reinterpret_cast<const D*>(&one), xg, ni, yg, ni, reinterpret_cast<const D*>(&zero), out, wi),
-                            "gemm");
-                ++launches;
 
-                if (herm) {
-                    cuda::check(cuda::Types<T>::gemm(ctx.blas(), CUBLAS_OP_C, CUBLAS_OP_N, wi, wi, ni, reinterpret_cast<const D*>(&one), xg,
-                                                     ni, xg, ni, reinterpret_cast<const D*>(&zero), out + ww, wi), "gemm");
+                for (std::size_t h = 0; h < H; ++h) {
+                    const kern::Prod p = prods[h];
+                    const bool xl = p == kern::Prod::xty || p == kern::Prod::xhx || p == kern::Prod::xhy || p == kern::Prod::xtx;
+                    const bool xr = p == kern::Prod::xhx || p == kern::Prod::xtx;
+                    const bool cj = p == kern::Prod::xhx || p == kern::Prod::yhy || p == kern::Prod::xhy;
+                    const D* lg = ptr(xl ? x : y) + g.c0 * n, *rg = ptr(xr ? x : y) + g.c0 * n;
+                    cuda::check(cuda::Types<T>::gemm(ctx.blas(), cj ? CUBLAS_OP_C : CUBLAS_OP_T, CUBLAS_OP_N, wi, wi, ni,
+                                                     reinterpret_cast<const D*>(&one), lg, ni, rg, ni, reinterpret_cast<const D*>(&zero),
+                                                     out0 + h * ww, wi), "gemm");
                     ++launches;
                 }
 
                 continue;
             }
 
-            const kern::GramPlan gp = kern::gram_plan(n, g.w, sizeof(T), bil, herm != nullptr);
+            const kern::GramPlan gp = kern::gram_plan(n, g.w, sizeof(T), prods);
 
             if (!rbuf || rbuf->bytes < ptotal * sizeof(T)) {
                 rbuf = std::make_shared<cuda::Buffer>(ptotal * sizeof(T));
@@ -847,7 +862,7 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
             // reduction has read them before this kernel runs), the sums to gbuf
             CUfunction k = ctx.kernel(cuda::prelude(cplx, single) + "#define MM " + std::to_string(g.w) + "\n" + gp.src);
             unsigned long long nn = n, off = g.c0, zoff = 0, soff = g.soff;
-            void* xp = x.buf->p, *yp = (bil ? y : x).buf->p, *pp = rbuf->p, *sp = gbuf->p;
+            void* xp = x.buf->p, *yp = y.buf->p, *pp = rbuf->p, *sp = gbuf->p;
             void* args[] = {&nn, &off, &xp, &yp, &pp, &zoff};
             ctx.launch(k, gp.groups, args);
             CUfunction kr = ctx.kernel(cuda::prelude(cplx, single) + kern::gram_reduce_src(gp.groups, gp.parts));
@@ -860,27 +875,22 @@ struct CudaOps : GpuOpsBase<CudaOps<T>, T, CudaBlock> {
         cuda::check(cudaMemcpyAsync(ps.data(), gbuf->p, ps.size() * sizeof(T), cudaMemcpyDeviceToHost, ctx.stream()), "cudaMemcpyAsync");
         cuda::check(cudaStreamSynchronize(ctx.stream()), "cudaStreamSynchronize");
         ++syncs;
-        Blk<T> r(m, m);
 
-        if (herm) {
-            *herm = Blk<T>(m, m);
+        for (std::size_t h = 0; h < H; ++h) {
+            *out[h] = Blk<T>(m, m);
         }
 
         for (const Part& g : gs) {
             const std::size_t ww = g.w * g.w;
 
-            for (std::size_t j = 0; j < g.w; ++j) {
-                for (std::size_t i = 0; i < g.w; ++i) {
-                    r(g.c0 + i, g.c0 + j) = ps[g.soff + i + j * g.w];
-
-                    if (herm) {
-                        (*herm)(g.c0 + i, g.c0 + j) = ps[g.soff + ww + i + j * g.w];
+            for (std::size_t h = 0; h < H; ++h) {
+                for (std::size_t j = 0; j < g.w; ++j) {
+                    for (std::size_t i = 0; i < g.w; ++i) {
+                        (*out[h])(g.c0 + i, g.c0 + j) = ps[g.soff + h * ww + i + j * g.w];
                     }
                 }
             }
         }
-
-        return r;
     }
 };
 
