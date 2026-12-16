@@ -32,17 +32,18 @@ jobs:
           python-version: ${{ matrix.python_version }}
       - uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64  # MSYS2 dropped suitesparse/lapack/tools-git from MINGW64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc-fortran
-            mingw-w64-x86_64-suitesparse
-            mingw-w64-x86_64-lapack
-            mingw-w64-x86_64-openblas
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-tools-git
-      - name: Put MSYS2_MinGW64 on PATH
-        run: echo "D:/a/_temp/msys64/mingw64/bin" >> $GITHUB_PATH
+            mingw-w64-ucrt-x86_64-gcc-fortran
+            mingw-w64-ucrt-x86_64-suitesparse
+            mingw-w64-ucrt-x86_64-lapack
+            mingw-w64-ucrt-x86_64-openblas
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-tools-git
+      - name: Put MSYS2 UCRT64 on PATH
+        run: echo "D:/a/_temp/msys64/ucrt64/bin" >> $GITHUB_PATH
       - name: Create Python import library for MinGW
         run: |
           # Get Python paths
@@ -72,17 +73,17 @@ jobs:
           echo "Copied $PYTHON_LIB to $LIBS_DIR"
       - name: Bundle MinGW DLLs and Build Wheel
         env:
-          UMFPACK_INCLUDE: "D:/a/_temp/msys64/mingw64/include/suitesparse;D:/a/_temp/msys64/mingw64/include"
-          UMFPACK_LIB: "D:/a/_temp/msys64/mingw64/lib"
+          UMFPACK_INCLUDE: "D:/a/_temp/msys64/ucrt64/include/suitesparse;D:/a/_temp/msys64/ucrt64/include"
+          UMFPACK_LIB: "D:/a/_temp/msys64/ucrt64/lib"
           FC: gfortran
           CC: gcc
           CXX: g++
-          PKG_CONFIG_PATH: "D:/a/_temp/msys64/mingw64/lib/pkgconfig"
+          PKG_CONFIG_PATH: "D:/a/_temp/msys64/ucrt64/lib/pkgconfig"
         run: |
           cd python/
 
           # Copy MinGW runtime DLLs into package folder before building
-          MINGW_BIN="D:/a/_temp/msys64/mingw64/bin"
+          MINGW_BIN="D:/a/_temp/msys64/ucrt64/bin"
           for dll in libgomp-1.dll libwinpthread-1.dll; do
             if [ -f "$MINGW_BIN/$dll" ]; then
               cp "$MINGW_BIN/$dll" blocksolver/

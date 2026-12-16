@@ -3,6 +3,13 @@ set -e
 
 cd /src/python/
 
+# manylinux2014 ships GCC 10.2, but NumPy >= 2.5 has no manylinux2014 wheels and its
+# source build needs GCC >= 10.3; cap NumPy everywhere pip runs, including the isolated
+# build environment of "python -m build" (PIP_CONSTRAINT is inherited by it)
+echo 'numpy<2.5' > /tmp/numpy-constraint.txt
+export PIP_CONSTRAINT=/tmp/numpy-constraint.txt
+export PIP_PREFER_BINARY=1
+
 # Build wheels for each Python version
 for PYBIN in /opt/python/cp3{8,9,10,11,12,13,14}*/bin/; do
     if [ -d "$PYBIN" ]; then
