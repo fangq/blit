@@ -22,7 +22,8 @@ echo "Checking PyPI for existing wheels..."
 UPLOAD_TO_PYPI=1
 
 # Fetch the list of files from PyPI simple API
-PYPI_FILES=$(curl -sL https://pypi.org/simple/blocksolver/ 2>/dev/null | grep -oP '(?<=href=")[^"]+\.whl(?=")' | xargs -I {} basename {})
+# (hrefs end in "...whl#sha256=..."; take the bare file names, portable ERE for GNU/BSD grep)
+PYPI_FILES=$(curl -sL https://pypi.org/simple/blocksolver/ 2>/dev/null | grep -oE '[^/"#>]+\.whl' | sort -u)
 
 if [ -n "$PYPI_FILES" ]; then
     echo "Existing wheels on PyPI:"
